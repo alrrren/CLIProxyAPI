@@ -102,6 +102,9 @@ type Capabilities struct {
 	// in SchedulerPickRequest.Candidates. When false (default), Candidates only contains
 	// credentials from the highest available priority tier.
 	SchedulerAcrossPriorities bool
+	// SchedulerPickCancel opts into receiving scheduler.pick.cancel push notifications
+	// when a request context is canceled while scheduler.pick is in flight (schema v11+).
+	SchedulerPickCancel bool
 	// SchedulerContinuity optionally evaluates bounded pre-admission continuity when
 	// eligible Codex credentials are waiting for quota recovery or after a pre-output 429.
 	SchedulerContinuity SchedulerContinuity
@@ -116,6 +119,9 @@ type Capabilities struct {
 	// When AuthProvider/AuthProviders is declared, only ExecutorModelScopeStatic registers an
 	// unauthenticated static model client in ModelRegistry.
 	ExecutorModelScope ExecutorModelScope
+	// ExecutorAuthProviders lists credential providers whose Home-selected auth can
+	// be passed to Executor. An empty list leaves this capability disabled.
+	ExecutorAuthProviders []string
 	// ExecutorInputFormats lists request protocols accepted directly by Executor. Executors must declare at least one.
 	ExecutorInputFormats []string
 	// ExecutorOutputFormats lists response protocols emitted directly by Executor. Executors must declare at least one.
@@ -156,7 +162,7 @@ type Capabilities struct {
 	RequestInterceptorPatchBodyAfter bool
 	// RequestLifecyclePlugin asynchronously receives one terminal event for each request that reached request interception.
 	RequestLifecyclePlugin RequestLifecyclePlugin
-	// ResponseInterceptor rewrites successful non-streaming HTTP execution responses before downstream delivery.
+	// ResponseInterceptor rewrites successful non-streaming HTTP responses (execution, count_tokens, and model-directory responses) before downstream delivery.
 	ResponseInterceptor ResponseInterceptor
 	// StreamChunkInterceptor rewrites successful HTTP stream chunks before downstream delivery.
 	StreamChunkInterceptor StreamChunkInterceptor
@@ -585,6 +591,17 @@ type Scheduler interface {
 // or a built-in provider before model-to-provider resolution and auth selection.
 type ModelRouter interface {
 	RouteModel(context.Context, ModelRouteRequest) (ModelRouteResponse, error)
+}
+
+// SchedulerPickCancelRequest notifies a scheduler plugin that an in-flight
+// scheduler.pick request context was canceled or exceeded its deadline.
+type SchedulerPickCancelRequest struct {
+	// Plugin is the metadata of the plugin being notified.
+	Plugin Metadata `json:"plugin,omitempty"`
+	// SelectionID matches the selection_id metadata carried on SchedulerPickRequest.
+	SelectionID string `json:"selection_id"`
+	// Reason describes why the pick context ended ("canceled", "deadline_exceeded", or "done").
+	Reason string `json:"reason,omitempty"`
 }
 
 // SchedulerPickRequest describes the routing context offered to a scheduler plugin.
@@ -1183,6 +1200,42 @@ type HostAffinityLookupResponse struct {
 	Unavailable bool `json:"unavailable,omitempty"`
 }
 
+// HostContextDoneRequest asks the host whether the request context bound to host_callback_id is done.
+type HostContextDoneRequest struct {
+	// HostCallbackID identifies the active host callback context supplied on the plugin RPC request.
+	HostCallbackID string `json:"host_callback_id"`
+}
+
+// HostContextDoneResponse reports whether the host callback context is done.
+type HostContextDoneResponse struct {
+	// Done reports whether the bound context has been canceled, timed out, or closed.
+	Done bool `json:"done"`
+	// Reason classifies why the context ended ("canceled", "deadline_exceeded", "closed", or "done").
+	Reason string `json:"reason,omitempty"`
+	// Error carries the underlying context error text when Done is true.
+	Error string `json:"error,omitempty"`
+}
+
+// HostContextWaitRequest asks the host to wait until the request context bound to host_callback_id is done or timeout_ms elapses.
+type HostContextWaitRequest struct {
+	// HostCallbackID identifies the active host callback context supplied on the plugin RPC request.
+	HostCallbackID string `json:"host_callback_id"`
+	// TimeoutMS bounds the wait in milliseconds. Zero waits until the context or callback scope ends.
+	TimeoutMS int64 `json:"timeout_ms,omitempty"`
+}
+
+// HostContextWaitResponse reports the outcome of waiting on a host callback context.
+type HostContextWaitResponse struct {
+	// Done reports whether the bound context has been canceled, timed out, or closed.
+	Done bool `json:"done"`
+	// TimedOut reports whether timeout_ms elapsed while the context was still active.
+	TimedOut bool `json:"timed_out,omitempty"`
+	// Reason classifies why the context ended ("canceled", "deadline_exceeded", "closed", or "done").
+	Reason string `json:"reason,omitempty"`
+	// Error carries the underlying context error text when Done is true.
+	Error string `json:"error,omitempty"`
+}
+
 // HostRoutingResetCooldownRequest asks the host to clear quota and cooldown routing state for one credential.
 type HostRoutingResetCooldownRequest struct {
 	// AuthIndex identifies the credential index.
@@ -1319,6 +1372,17 @@ type ExecutorRequest struct {
 	HTTPClient HostHTTPClient `json:"-"`
 }
 
+// UsageAttribution reports optional upstream credential identity
+// resolved by a plugin executor when no built-in credential was selected upfront.
+type UsageAttribution struct {
+	// AuthIndex identifies the selected credential index.
+	AuthIndex string `json:"auth_index,omitempty"`
+	// AuthType identifies the selected credential type (e.g. "oauth", "api_key").
+	AuthType string `json:"auth_type,omitempty"`
+	// Source identifies the upstream account, project, or credential label.
+	Source string `json:"source,omitempty"`
+}
+
 // ExecutorResponse returns a non-streaming executor result.
 type ExecutorResponse struct {
 	// Payload contains the raw response body.
@@ -1327,6 +1391,8 @@ type ExecutorResponse struct {
 	Headers http.Header
 	// Metadata is an extension bag for executor-specific response data.
 	Metadata map[string]any
+	// Attribution reports optional upstream credential identity for usage tracking.
+	Attribution *UsageAttribution `json:"attribution,omitempty"`
 }
 
 // ExecutorStreamResponse returns a streaming executor result.
@@ -1335,6 +1401,8 @@ type ExecutorStreamResponse struct {
 	Headers http.Header
 	// Chunks yields streaming payload chunks until the channel closes.
 	Chunks <-chan ExecutorStreamChunk
+	// Attribution reports optional upstream credential identity for usage tracking.
+	Attribution *UsageAttribution `json:"attribution,omitempty"`
 }
 
 // ExecutorStreamChunk carries one streaming payload chunk or an error.
@@ -1376,7 +1444,7 @@ type RequestLifecyclePlugin interface {
 	HandleRequestComplete(context.Context, RequestCompletion) error
 }
 
-// ResponseInterceptor rewrites successful non-streaming execution responses before downstream delivery.
+// ResponseInterceptor rewrites successful non-streaming responses (execution, count_tokens, and model-directory responses) before downstream delivery.
 type ResponseInterceptor interface {
 	InterceptResponse(context.Context, ResponseInterceptRequest) (ResponseInterceptResponse, error)
 }
@@ -1472,6 +1540,13 @@ type RequestInterceptResponse struct {
 	ClearHeaders []string
 	// Terminate stops the interceptor chain and prevents the request from reaching an upstream executor.
 	Terminate bool
+	// TerminateScope narrows Terminate for after-auth interceptors. Empty or
+	// "request" keeps request-final behavior. "credential" means the selected
+	// credential is unusable for this request only: no cooldown, no failure
+	// counting, no usage record, and selection continues with the next
+	// candidate. If no candidate is left, the interceptor's response is returned.
+	// Unknown values behave as "request". Before-auth interceptors ignore it.
+	TerminateScope string
 	// StatusCode is the downstream HTTP status used when Terminate is true. Invalid values default to 403.
 	StatusCode int
 	// ResponseHeaders contains downstream response headers used when Terminate is true.
@@ -1535,8 +1610,23 @@ type RequestCompletion struct {
 	Metadata       map[string]any
 }
 
+// ResponseInterceptRequest.Kind values identifying the intercepted response category.
+const (
+	// ResponseInterceptKindModelList identifies model-directory and model-detail catalog responses.
+	ResponseInterceptKindModelList = "model_list"
+	// ResponseInterceptKindExecution identifies non-streaming model execution responses.
+	ResponseInterceptKindExecution = "execution"
+	// ResponseInterceptKindCountTokens identifies non-streaming token-counting responses.
+	ResponseInterceptKindCountTokens = "count_tokens"
+)
+
 // ResponseInterceptRequest describes a successful non-streaming response.
 type ResponseInterceptRequest struct {
+	// Kind identifies the response being intercepted ("model_list", "execution", or "count_tokens").
+	// Empty means unknown (older hosts); plugins must then fall back to their own detection.
+	// Kept as the first struct field without a JSON tag so plugins can read it from the leading
+	// bytes of the RPC frame without decoding a large response body.
+	Kind            string
 	RequestID       string
 	SourceFormat    string
 	Model           string
@@ -1548,7 +1638,10 @@ type ResponseInterceptRequest struct {
 	RequestBody     []byte
 	Body            []byte
 	StatusCode      int
-	Metadata        map[string]any
+	// Metadata is a best-effort cloned context snapshot. Treat it as read-only, JSON-like,
+	// and an open map: plugins must ignore keys they do not recognize, and the host may add
+	// keys in any release without a schema bump.
+	Metadata map[string]any
 }
 
 // ResponseInterceptResponse returns non-streaming response modifications.
@@ -1909,6 +2002,10 @@ type UsageDetail struct {
 	// TotalTokens is the total token count.
 	TotalTokens int64
 
+	// CacheCreation5mTokens is the optional 5-minute TTL cache creation token count.
+	CacheCreation5mTokens *int64
+	// CacheCreation1hTokens is the optional 1-hour TTL cache creation token count.
+	CacheCreation1hTokens *int64
 	// TextInputTokens is the optional text input token count.
 	TextInputTokens *int64
 	// ImageInputTokens is the optional image input token count.
