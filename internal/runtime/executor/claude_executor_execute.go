@@ -222,7 +222,7 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}
 	helps.NormalizeClaudeToolPropertyNamesDoc(doc)
 	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, helps.APIKeyModelIsCompat(req))
-	if fp.ApplyCLIIdentity && !(confirmedClaudeCode && helps.ClaudeNativeIdentityMatchesCredential(incomingHeaders, doc.Bytes(), claudeSessionID, auth)) {
+	if fp.ApplyCLIIdentity && !(confirmedClaudeCode && claudeCodeDetection.Confirmed && helps.ClaudeNativeIdentityMatchesCredential(incomingHeaders, doc.Bytes(), claudeSessionID, auth)) {
 		err = applyClaudeCLIIdentityDoc(doc, auth, apiKey, url, claudeSessionID, fp.SynthesizeIdentity)
 		if err != nil {
 			return resp, err
