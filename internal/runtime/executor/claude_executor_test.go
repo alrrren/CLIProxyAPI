@@ -10787,6 +10787,7 @@ func TestClaudeExecutor_NativeOAuthPreservesIdentityAndCorrelation(t *testing.T)
 		stabilize bool
 		extra     bool
 		override  bool
+		noCloak   bool
 	}{
 		{name: "payload override", override: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", preserve: true},
 		{name: "stream payload override", stream: true, override: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", preserve: true},
@@ -10800,6 +10801,8 @@ func TestClaudeExecutor_NativeOAuthPreservesIdentityAndCorrelation(t *testing.T)
 		{name: "stream switched account", stream: true, account: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
 		{name: "session mismatch", account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", session: "99999999-2222-4333-8444-555555555555"},
 		{name: "stream session mismatch", stream: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", session: "99999999-2222-4333-8444-555555555555"},
+		{name: "unconfirmed sdk-py with cloak never", noCloak: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
+		{name: "stream unconfirmed sdk-py with cloak never", stream: true, noCloak: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
 	}
 
 	for _, tt := range tests {
@@ -10854,6 +10857,11 @@ func TestClaudeExecutor_NativeOAuthPreservesIdentityAndCorrelation(t *testing.T)
 				"base_url": server.URL,
 			}}
 			auth.Metadata["account_uuid"] = tt.account
+			if tt.noCloak {
+				// The Python SDK entrypoint matches the request shape without native confirmation.
+				incoming.Set("User-Agent", "claude-cli/2.1.321 (external, sdk-py, agent-sdk/0.1.0)")
+				auth.Metadata["cloak_mode"] = "never"
+			}
 			req := cliproxyexecutor.Request{Model: "claude-opus-4-6", Payload: payload}
 			opts := cliproxyexecutor.Options{
 				Stream:          tt.stream,
@@ -10874,6 +10882,14 @@ func TestClaudeExecutor_NativeOAuthPreservesIdentityAndCorrelation(t *testing.T)
 				}
 			} else if _, errExecute := executor.Execute(context.Background(), auth, req, opts); errExecute != nil {
 				t.Fatalf("Execute() error = %v", errExecute)
+			}
+
+			if tt.noCloak {
+				const want = `{"device_id":"0000000000000000000000000000000000000000000000000000000000000000","account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","session_id":"11111111-2222-4333-8444-555555555555"}`
+				if got := ojson.GetBytes(seenBody, "metadata.user_id").String(); got != want {
+					t.Fatalf("metadata.user_id = %q, want selected credential identity %q", got, want)
+				}
+				return
 			}
 
 			if got := ojson.GetBytes(seenBody, "metadata.user_id").String(); tt.preserve && got != expectedIdentity {
