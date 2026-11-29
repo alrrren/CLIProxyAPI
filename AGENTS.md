@@ -62,3 +62,7 @@ go build -o test-output ./cmd/server && rm test-output # Verify compile (REQUIRE
 - Avoid wall-clock `time.Sleep` in TTL, expiration, ordering, or cache-eviction unit tests due to platform timer granularity (e.g. Windows default timer resolution of ~15.6ms) and CI jitter under load; prefer controllable clocks (`nowFunc` / mock clock), explicit timestamp manipulation, or deterministic synchronization primitives.
 - Note: if modifying features that involve CLIProxyAPIHome, check if corresponding updates are needed in the CLIProxyAPIHome repository.
 - Endpoints under the `/v0/management` base URL are deprecated and no longer maintained. For any feature changes, do not modify endpoints under `/v0/management` unless necessary to fix compilation errors.
+
+## Fork
+
+This fork carries native Claude Code safeguards under `internal/runtime/executor/` (fork-only diffs: `claude_executor_execute.go`, `claude_executor_request.go`, `claude_executor_stream.go`, `claude_executor_test.go`, `helps/claude_credential_identity.go`, `helps/claude_credential_identity_test.go`). The live service runs this fork's build under launchd label `com.aleks.cliproxyapi`, never Homebrew. Upstream syncs and deploys follow `~/.config/cliproxyapi/SYNC-TIP.md`. Never `brew install/upgrade/services` CLIProxyAPI.
