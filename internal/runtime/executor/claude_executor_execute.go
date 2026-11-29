@@ -280,14 +280,13 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		return resp, err
 	}
 	// Operator payload rules ran after the original detection and can strip
-	// native identity from the final body. A body that no longer matches even
-	// the Claude Code shape loses caller software headers and receives the CLI
-	// baseline; a shape-only body keeps confirmation so the header writer's own
-	// cloak_mode "never" handling (baseline headers, helper and streaming
-	// negotiation) still applies.
+	// native identity from the final body. Only a strongly confirmed final body
+	// keeps caller software headers. Under cloak_mode "never" a shape-only body
+	// stays confirmed because the header writer's own weak path already sends
+	// the CLI baseline there while keeping helper and streaming negotiation.
 	finalDetection := helps.DetectClaudeCodeRequest(incomingHeaders, bodyForUpstream, false, e.cfg)
 	nativeHeaderConfirmation := confirmedClaudeCode && !cloaked &&
-		(finalDetection.Confirmed || finalDetection.ConfirmedShape)
+		(finalDetection.Confirmed || (wirePolicy.ExplicitNever && finalDetection.ConfirmedShape))
 	if errHeaders := applyClaudeHeadersWithNativeProfile(
 		httpReq,
 		auth,
