@@ -273,6 +273,12 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	if err != nil {
 		return nil, err
 	}
+	// Operator payload rules ran after the original detection and can strip
+	// native identity from the final body. Re-confirm the body actually sent
+	// before keeping the caller's software headers; revalidation is
+	// conservative and a stripped body receives the CLI baseline.
+	nativeHeaderConfirmation := confirmedClaudeCode && !cloaked &&
+		helps.DetectClaudeCodeRequest(incomingHeaders, bodyForUpstream, false, e.cfg).Confirmed
 	if errHeaders := applyClaudeHeadersWithNativeProfile(
 		httpReq,
 		auth,
@@ -282,7 +288,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		bodyForUpstream,
 		e.cfg,
 		incomingHeaders,
-		confirmedClaudeCode && !cloaked,
+		nativeHeaderConfirmation,
 		claudeCodeDetection.HelperProfile,
 		claudeSessionID,
 	); errHeaders != nil {
