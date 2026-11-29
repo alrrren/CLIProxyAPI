@@ -188,6 +188,77 @@ func TestPayloadBarrierClaudeDoesNotReplayFiltersOrReinjectIdentity(t *testing.T
 	}
 }
 
+// SYNC-TIP.md's first patch contract ties native software headers to the final payload.
+func TestPayloadBarrierClaudeNativeHeadersFollowFinalIdentity(t *testing.T) {
+	const model = "claude-opus-4-6"
+	const userID = `{"device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","session_id":"11111111-2222-4333-8444-555555555555"}`
+	const callerUA = "claude-cli/2.1.345 (external, cli)"
+	const callerPackage = "0.130.0"
+	const callerTimeout = "300"
+	for _, method := range []string{"Execute", "ExecuteStream"} {
+		for _, tc := range []struct {
+			name, wantUA, wantPackage, wantTimeout string
+			filterIdentity                         bool
+		}{
+			{name: "intact", wantUA: callerUA, wantPackage: callerPackage, wantTimeout: callerTimeout},
+			{name: "filtered", filterIdentity: true, wantUA: "claude-cli/2.1.321 (external, cli)", wantPackage: "0.128.0", wantTimeout: "600"},
+		} {
+			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				cfg := &config.Config{}
+				if tc.filterIdentity {
+					cfg.Payload.Filter = []config.PayloadFilterRule{{
+						Models: []config.PayloadModelRule{{Name: model}},
+						Params: []string{"metadata.user_id"},
+					}}
+				}
+				stream := method == "ExecuteStream"
+				doc := ojson.NewDocString(`{"model":"claude-opus-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+				if errSet := doc.Set("metadata.user_id", userID); errSet != nil {
+					t.Fatal(errSet)
+				}
+				if errSet := doc.Set("stream", stream); errSet != nil {
+					t.Fatal(errSet)
+				}
+				payload := doc.Bytes()
+				auth := claudeNativeHelperOAuthAuth("")
+				auth.Attributes["cloak_mode"] = "never"
+				req := cliproxyexecutor.Request{Model: model, Payload: payload}
+				opts := cliproxyexecutor.Options{
+					Stream:          stream,
+					SourceFormat:    sdktranslator.FormatClaude,
+					OriginalRequest: payload,
+					Headers: http.Header{
+						"User-Agent":                  {callerUA},
+						"X-App":                       {"cli"},
+						"Anthropic-Beta":              {"claude-code-20250219"},
+						"X-Claude-Code-Session-Id":    {"11111111-2222-4333-8444-555555555555"},
+						"X-Stainless-Package-Version": {callerPackage},
+						"X-Stainless-Timeout":         {callerTimeout},
+					},
+				}
+				body, headers := captureClaudeIssue7000(t, NewClaudeExecutor(cfg), auth, req, opts, method)
+				identity := ojson.GetBytes(body, "metadata.user_id")
+				if tc.filterIdentity {
+					if identity.Exists() {
+						t.Errorf("filtered metadata.user_id = %s, want absent", identity.Raw)
+					}
+				} else if got := identity.String(); got != userID {
+					t.Errorf("metadata.user_id = %q, want %q", got, userID)
+				}
+				for header, want := range map[string]string{
+					"User-Agent":                  tc.wantUA,
+					"X-Stainless-Package-Version": tc.wantPackage,
+					"X-Stainless-Timeout":         tc.wantTimeout,
+				} {
+					if got := headers.Get(header); got != want {
+						t.Errorf("upstream %s = %q, want %q", header, got, want)
+					}
+				}
+			})
+		}
+	}
+}
+
 type captureEffectiveServiceTierPlugin struct {
 	authID  string
 	records chan usage.Record
