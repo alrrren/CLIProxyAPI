@@ -1266,12 +1266,10 @@ func applyClaudeHeadersWithNativeProfile(
 	incomingBetas := strings.TrimSpace(strings.Join(helps.HeaderValuesCaseInsensitive(incomingHeaders, "Anthropic-Beta"), ","))
 	countTokens := r.URL != nil && strings.HasSuffix(r.URL.Path, "/count_tokens")
 	preserveThreadCapabilities := !countTokens && (incomingBetas != "" || len(extraBetas) > 0) && ojson.GetBytesNoCopy(body, "thread").IsObject()
-	if !confirmedClaudeCode && !wirePolicy.Cloak && wirePolicy.ExplicitNever && !wirePolicy.Uncloak {
-		det := helps.DetectClaudeCodeRequest(incomingHeaders, body, countTokens, cfg)
-		if det.ConfirmedShape {
-			confirmedClaudeCode = true
-			helperProfile = helperProfile || (!det.BetasPresent && !countTokens)
-		}
+	det := helps.DetectClaudeCodeRequest(incomingHeaders, body, countTokens, cfg)
+	if !confirmedClaudeCode && !wirePolicy.Cloak && wirePolicy.ExplicitNever && !wirePolicy.Uncloak && det.ConfirmedShape {
+		confirmedClaudeCode = true
+		helperProfile = helperProfile || (!det.BetasPresent && !countTokens)
 	}
 	requestedMap := claudeRequestedBetas(incomingBetas, extraBetas)
 	advisorNeeded := requestedMap[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(body)
@@ -1524,8 +1522,16 @@ func applyClaudeHeadersWithNativeProfile(
 		return nil
 	}
 
+	// Effective confirmation can be true through the cloak_mode "never" plus
+	// confirmed-shape path (isEffectiveConfirmedClaudeCode) without the strong
+	// native detector confirming the actual request. Only that weak path is
+	// held back here: header preservation keeps its caller-owned values solely
+	// for a strongly confirmed native request, so a shape-only caller under
+	// cloak_mode "never" receives the CLI baseline like any unconfirmed client.
+	weaklyConfirmed := !det.Confirmed && !wirePolicy.Cloak && wirePolicy.ExplicitNever && !wirePolicy.Uncloak && det.ConfirmedShape
+	nativeConfirmedClaudeCode := confirmedClaudeCode && !weaklyConfirmed
 	identityHeader := func(name, fallback string) {
-		if confirmedClaudeCode {
+		if nativeConfirmedClaudeCode {
 			misc.EnsureHeader(r.Header, incomingHeaders, name, fallback)
 			return
 		}
@@ -1540,14 +1546,14 @@ func applyClaudeHeadersWithNativeProfile(
 	identityHeader("X-Stainless-Lang", "js")
 	// Native async SDK helpers add this header independently of body.stream.
 	// Preserve it only after the complete native-client detector succeeds.
-	if confirmedClaudeCode && helps.HeaderValueCaseInsensitive(incomingHeaders, "X-Stainless-Async") == "async" {
+	if nativeConfirmedClaudeCode && helps.HeaderValueCaseInsensitive(incomingHeaders, "X-Stainless-Async") == "async" {
 		r.Header.Set("X-Stainless-Async", "async")
 	}
 	// Claude Code omits X-Stainless-Timeout on count_tokens; only a confirmed
 	// native client that sent one of its own keeps it there.
 	if !countTokens {
 		identityHeader("X-Stainless-Timeout", hdrDefault(hd.Timeout, "600"))
-	} else if confirmedClaudeCode {
+	} else if nativeConfirmedClaudeCode {
 		if incomingTimeout := helps.HeaderValueCaseInsensitive(incomingHeaders, "X-Stainless-Timeout"); incomingTimeout != "" {
 			r.Header.Set("X-Stainless-Timeout", incomingTimeout)
 		}
@@ -1643,10 +1649,11 @@ func applyClaudeHeadersWithNativeProfile(
 	// Confirmed Claude Code requests may contribute their real software profile.
 	// Unconfirmed clients always receive the CLI baseline instead of being
 	// allowed to populate or reuse another client's software profile.
-	if wirePolicy.ExplicitNever && confirmedClaudeCode {
-		helps.ApplyClaudeLegacyDeviceHeaders(r, incomingHeaders, cfg, true, true)
-	} else if stabilizeDeviceProfile {
-		if confirmedClaudeCode {
+	// Stabilization is checked first so its pinned profile stays authoritative
+	// even for an account with cloak_mode "never"; legacy preservation only
+	// applies to a request the strong native detector confirmed.
+	if stabilizeDeviceProfile {
+		if nativeConfirmedClaudeCode {
 			var errDeviceProfile error
 			deviceProfile, errDeviceProfile = helps.ResolveClaudeDeviceProfileRequired(r.Context(), auth, apiKey, incomingHeaders, cfg)
 			if errDeviceProfile != nil {
@@ -1656,10 +1663,12 @@ func applyClaudeHeadersWithNativeProfile(
 		} else {
 			helps.ApplyClaudeDefaultDeviceProfileHeaders(r, cfg)
 		}
+	} else if wirePolicy.ExplicitNever && nativeConfirmedClaudeCode {
+		helps.ApplyClaudeLegacyDeviceHeaders(r, incomingHeaders, cfg, true, true)
 	} else {
-		helps.ApplyClaudeLegacyDeviceHeaders(r, incomingHeaders, cfg, confirmedClaudeCode)
+		helps.ApplyClaudeLegacyDeviceHeaders(r, incomingHeaders, cfg, nativeConfirmedClaudeCode)
 	}
-	if confirmedClaudeCode && helps.DetectClaudeCodeRequest(incomingHeaders, body, countTokens, cfg).Confirmed {
+	if confirmedClaudeCode && det.Confirmed {
 		for name, values := range incomingHeaders {
 			lowerName := strings.ToLower(name)
 			// Keep stabilized pins and explicit-never validation authoritative for software fields.
