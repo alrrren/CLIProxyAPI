@@ -1454,7 +1454,7 @@ func TestClaudeExecutor_ConfiguredNativeEntrypointPassesThroughWithRealProfile(t
 	}
 }
 
-func TestClaudeExecutor_CloakModeNeverPreservesConfirmedShapeClaudeCodeCallerHeaders(t *testing.T) {
+func TestClaudeExecutor_CloakModeNeverUsesBaselineHeadersForShapeOnlyCaller(t *testing.T) {
 	helps.ResetClaudeDeviceProfileCache()
 	var seenBody []byte
 	var seenHeaders http.Header
@@ -1468,21 +1468,25 @@ func TestClaudeExecutor_CloakModeNeverPreservesConfirmedShapeClaudeCodeCallerHea
 
 	const sessionID = "44444444-5555-4666-8777-888888888888"
 	const userID = `{"account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","device_id":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","session_id":"44444444-5555-4666-8777-888888888888"}`
-	const callerUA = "claude-cli/2.1.345 (external, sdk-py, agent-sdk/0.3.276)"
 	payload := []byte(`{"model":"claude-haiku-5-5","max_tokens":1024,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.304.c80; cc_entrypoint=sdk-py"},{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK."},{"type":"text","text":"You are naming a coding session."}],"tools":[],"messages":[{"role":"user","content":[{"type":"text","text":"name session"}]}],"metadata":{"user_id":` + fmt.Sprintf("%q", userID) + `}}`)
 	incoming := http.Header{
-		"User-Agent":     {callerUA},
-		"X-App":          {"cli"},
-		"Anthropic-Beta": {"interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,structured-outputs-2025-12-15"},
+		"User-Agent":        {"claude-cli/2.1.345 (external, sdk-py, agent-sdk/0.3.276)"},
+		"X-App":             {"cli-bg"},
+		"Anthropic-Version": {"2023-01-01"},
+		"Anthropic-Beta":    {"interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,structured-outputs-2025-12-15"},
 		"Anthropic-Dangerous-Direct-Browser-Access": {"true"},
 		"X-Claude-Code-Session-Id":                  {sessionID},
-		"X-Stainless-Package-Version":               {"0.128.0"},
-		"X-Stainless-Runtime-Version":               {"v26.12.1"},
-		"X-Stainless-Os":                            {"MacOS"},
-		"X-Stainless-Arch":                          {"arm64"},
+		"X-Stainless-Package-Version":               {"0.130.0"},
+		"X-Stainless-Runtime-Version":               {"v26.13.0"},
+		"X-Stainless-Os":                            {"Linux"},
+		"X-Stainless-Arch":                          {"x64"},
+		"X-Stainless-Retry-Count":                   {"1"},
+		"X-Stainless-Runtime":                       {"python"},
+		"X-Stainless-Lang":                          {"python"},
+		"X-Stainless-Timeout":                       {"300"},
+		"X-Stainless-Async":                         {"async"},
 	}
 	deviceIDs := []string{"0000000000000000000000000000000000000000000000000000000000000000"}
-	executor := NewClaudeExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{
 		ID: "auth-cloak-never-oauth",
 		Attributes: map[string]string{
@@ -1496,22 +1500,57 @@ func TestClaudeExecutor_CloakModeNeverPreservesConfirmedShapeClaudeCodeCallerHea
 		},
 	}
 
-	_, errExecute := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
-		Model:   "claude-haiku-5-5",
-		Payload: payload,
-	}, cliproxyexecutor.Options{
-		SourceFormat:    sdktranslator.FormatClaude,
-		OriginalRequest: payload,
-		Headers:         incoming,
-	})
-	if errExecute != nil {
-		t.Fatalf("Execute() error = %v", errExecute)
+	execute := func(t *testing.T, cfg *config.Config) {
+		t.Helper()
+		executor := NewClaudeExecutor(cfg)
+		_, errExecute := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
+			Model:   "claude-haiku-5-5",
+			Payload: payload,
+		}, cliproxyexecutor.Options{
+			SourceFormat:    sdktranslator.FormatClaude,
+			OriginalRequest: payload,
+			Headers:         incoming,
+		})
+		if errExecute != nil {
+			t.Fatalf("Execute() error = %v", errExecute)
+		}
 	}
 
-	assertClaudeFingerprint(t, seenHeaders, callerUA, "0.128.0", "v26.12.1", "MacOS", "arm64")
-	if bytes.Contains(seenBody, []byte(`"cache_control"`)) {
-		t.Fatalf("cloak_mode: never confirmed-shape helper unexpectedly injected cache_control: %s", seenBody)
-	}
+	t.Run("baseline", func(t *testing.T) {
+		execute(t, &config.Config{})
+
+		for header, want := range map[string]string{
+			"Anthropic-Version":       "2023-06-01",
+			"X-App":                   "cli",
+			"X-Stainless-Retry-Count": "0",
+			"X-Stainless-Runtime":     "node",
+			"X-Stainless-Lang":        "js",
+			"X-Stainless-Timeout":     "600",
+			"X-Stainless-Async":       "",
+		} {
+			if got := seenHeaders.Get(header); got != want {
+				t.Errorf("%s = %q, want %q", header, got, want)
+			}
+		}
+		assertClaudeFingerprint(t, seenHeaders, "claude-cli/2.1.321 (external, cli)", "0.128.0", "v26.12.1", "MacOS", "arm64")
+		if bytes.Contains(seenBody, []byte(`"cache_control"`)) {
+			t.Fatalf("cloak_mode: never confirmed-shape helper unexpectedly injected cache_control: %s", seenBody)
+		}
+	})
+
+	t.Run("stabilized profile", func(t *testing.T) {
+		stabilize := true
+		execute(t, &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
+			StabilizeDeviceProfile: &stabilize,
+			UserAgent:              "claude-cli/2.1.330 (external, cli)",
+			PackageVersion:         "0.129.0",
+			RuntimeVersion:         "v26.12.2",
+			OS:                     "MacOS",
+			Arch:                   "arm64",
+		}})
+
+		assertClaudeFingerprint(t, seenHeaders, "claude-cli/2.1.330 (external, cli)", "0.129.0", "v26.12.2", "MacOS", "arm64")
+	})
 }
 
 func TestClaudeExecutor_CloakModeNeverUsesConfiguredHeaderDefaultsBaseline(t *testing.T) {
@@ -10779,15 +10818,16 @@ func TestClaudeExecutor_CloakModePrefersStoredPrevReqOverCallerFake(t *testing.T
 
 func TestClaudeExecutor_NativeOAuthPreservesIdentityAndCorrelation(t *testing.T) {
 	tests := []struct {
-		name      string
-		stream    bool
-		account   string
-		session   string
-		preserve  bool
-		stabilize bool
-		extra     bool
-		override  bool
-		noCloak   bool
+		name       string
+		stream     bool
+		account    string
+		session    string
+		preserve   bool
+		stabilize  bool
+		extra      bool
+		override   bool
+		noCloak    bool
+		keepOSArch bool
 	}{
 		{name: "payload override", override: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", preserve: true},
 		{name: "stream payload override", stream: true, override: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", preserve: true},
@@ -10797,6 +10837,8 @@ func TestClaudeExecutor_NativeOAuthPreservesIdentityAndCorrelation(t *testing.T)
 		{name: "stream", stream: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", preserve: true},
 		{name: "stabilized non-stream", stabilize: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", preserve: true},
 		{name: "stabilized stream", stream: true, stabilize: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", preserve: true},
+		{name: "cloak never preserves device headers non-stream", stabilize: true, keepOSArch: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
+		{name: "cloak never preserves device headers stream", stream: true, stabilize: true, keepOSArch: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
 		{name: "switched account", account: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
 		{name: "stream switched account", stream: true, account: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
 		{name: "session mismatch", account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", session: "99999999-2222-4333-8444-555555555555"},
@@ -10851,17 +10893,24 @@ func TestClaudeExecutor_NativeOAuthPreservesIdentityAndCorrelation(t *testing.T)
 					Params: map[string]any{"metadata.user_id": expectedIdentity},
 				}}
 			}
-			executor := NewClaudeExecutor(cfg)
 			auth := &cliproxyauth.Auth{Metadata: claudeOAuthTestMetadata(), Attributes: map[string]string{
 				"api_key":  "sk-ant-oat01-test-native-preservation",
 				"base_url": server.URL,
 			}}
 			auth.Metadata["account_uuid"] = tt.account
+			if tt.keepOSArch {
+				cfg.ClaudeHeaderDefaults.OS = "Linux"
+				cfg.ClaudeHeaderDefaults.Arch = "x64"
+				incoming.Set("X-Stainless-Os", "MacOS")
+				incoming.Set("X-Stainless-Arch", "arm64")
+				auth.Metadata["cloak_mode"] = "never"
+			}
 			if tt.noCloak {
 				// The Python SDK entrypoint matches the request shape without native confirmation.
 				incoming.Set("User-Agent", "claude-cli/2.1.321 (external, sdk-py, agent-sdk/0.1.0)")
 				auth.Metadata["cloak_mode"] = "never"
 			}
+			executor := NewClaudeExecutor(cfg)
 			req := cliproxyexecutor.Request{Model: "claude-opus-4-6", Payload: payload}
 			opts := cliproxyexecutor.Options{
 				Stream:          tt.stream,
@@ -10884,6 +10933,17 @@ func TestClaudeExecutor_NativeOAuthPreservesIdentityAndCorrelation(t *testing.T)
 				t.Fatalf("Execute() error = %v", errExecute)
 			}
 
+			if tt.keepOSArch {
+				// config.example.yaml promises that cloak_mode: never preserves
+				// confirmed caller headers even with stabilization enabled.
+				if got := seenHeaders.Get("X-Stainless-Os"); got != "MacOS" {
+					t.Errorf("X-Stainless-Os = %q, want %q", got, "MacOS")
+				}
+				if got := seenHeaders.Get("X-Stainless-Arch"); got != "arm64" {
+					t.Errorf("X-Stainless-Arch = %q, want %q", got, "arm64")
+				}
+				return
+			}
 			if tt.noCloak {
 				const want = `{"device_id":"0000000000000000000000000000000000000000000000000000000000000000","account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","session_id":"11111111-2222-4333-8444-555555555555"}`
 				if got := ojson.GetBytes(seenBody, "metadata.user_id").String(); got != want {
