@@ -10818,15 +10818,16 @@ func TestClaudeExecutor_CloakModePrefersStoredPrevReqOverCallerFake(t *testing.T
 
 func TestClaudeExecutor_NativeOAuthPreservesIdentityAndCorrelation(t *testing.T) {
 	tests := []struct {
-		name      string
-		stream    bool
-		account   string
-		session   string
-		preserve  bool
-		stabilize bool
-		extra     bool
-		override  bool
-		noCloak   bool
+		name       string
+		stream     bool
+		account    string
+		session    string
+		preserve   bool
+		stabilize  bool
+		extra      bool
+		override   bool
+		noCloak    bool
+		keepOSArch bool
 	}{
 		{name: "payload override", override: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", preserve: true},
 		{name: "stream payload override", stream: true, override: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", preserve: true},
@@ -10836,6 +10837,8 @@ func TestClaudeExecutor_NativeOAuthPreservesIdentityAndCorrelation(t *testing.T)
 		{name: "stream", stream: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", preserve: true},
 		{name: "stabilized non-stream", stabilize: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", preserve: true},
 		{name: "stabilized stream", stream: true, stabilize: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", preserve: true},
+		{name: "cloak never preserves device headers non-stream", stabilize: true, keepOSArch: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
+		{name: "cloak never preserves device headers stream", stream: true, stabilize: true, keepOSArch: true, account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
 		{name: "switched account", account: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
 		{name: "stream switched account", stream: true, account: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
 		{name: "session mismatch", account: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", session: "99999999-2222-4333-8444-555555555555"},
@@ -10890,17 +10893,24 @@ func TestClaudeExecutor_NativeOAuthPreservesIdentityAndCorrelation(t *testing.T)
 					Params: map[string]any{"metadata.user_id": expectedIdentity},
 				}}
 			}
-			executor := NewClaudeExecutor(cfg)
 			auth := &cliproxyauth.Auth{Metadata: claudeOAuthTestMetadata(), Attributes: map[string]string{
 				"api_key":  "sk-ant-oat01-test-native-preservation",
 				"base_url": server.URL,
 			}}
 			auth.Metadata["account_uuid"] = tt.account
+			if tt.keepOSArch {
+				cfg.ClaudeHeaderDefaults.OS = "Linux"
+				cfg.ClaudeHeaderDefaults.Arch = "x64"
+				incoming.Set("X-Stainless-Os", "MacOS")
+				incoming.Set("X-Stainless-Arch", "arm64")
+				auth.Metadata["cloak_mode"] = "never"
+			}
 			if tt.noCloak {
 				// The Python SDK entrypoint matches the request shape without native confirmation.
 				incoming.Set("User-Agent", "claude-cli/2.1.321 (external, sdk-py, agent-sdk/0.1.0)")
 				auth.Metadata["cloak_mode"] = "never"
 			}
+			executor := NewClaudeExecutor(cfg)
 			req := cliproxyexecutor.Request{Model: "claude-opus-4-6", Payload: payload}
 			opts := cliproxyexecutor.Options{
 				Stream:          tt.stream,
@@ -10923,6 +10933,17 @@ func TestClaudeExecutor_NativeOAuthPreservesIdentityAndCorrelation(t *testing.T)
 				t.Fatalf("Execute() error = %v", errExecute)
 			}
 
+			if tt.keepOSArch {
+				// config.example.yaml promises that cloak_mode: never preserves
+				// confirmed caller headers even with stabilization enabled.
+				if got := seenHeaders.Get("X-Stainless-Os"); got != "MacOS" {
+					t.Errorf("X-Stainless-Os = %q, want %q", got, "MacOS")
+				}
+				if got := seenHeaders.Get("X-Stainless-Arch"); got != "arm64" {
+					t.Errorf("X-Stainless-Arch = %q, want %q", got, "arm64")
+				}
+				return
+			}
 			if tt.noCloak {
 				const want = `{"device_id":"0000000000000000000000000000000000000000000000000000000000000000","account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","session_id":"11111111-2222-4333-8444-555555555555"}`
 				if got := ojson.GetBytes(seenBody, "metadata.user_id").String(); got != want {
