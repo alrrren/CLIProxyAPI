@@ -1649,10 +1649,14 @@ func applyClaudeHeadersWithNativeProfile(
 	// Confirmed Claude Code requests may contribute their real software profile.
 	// Unconfirmed clients always receive the CLI baseline instead of being
 	// allowed to populate or reuse another client's software profile.
-	// Stabilization is checked first so its pinned profile stays authoritative
-	// even for an account with cloak_mode "never"; legacy preservation only
-	// applies to a request the strong native detector confirmed.
-	if stabilizeDeviceProfile {
+	// Per the header-defaults contract in config.example.yaml, cloak_mode
+	// "never" outranks stabilization: a strongly confirmed native caller keeps
+	// its own device headers even with stabilize-device-profile enabled. The
+	// branch keys on the strong native confirmation only, so a shape-only
+	// caller under "never" falls through to the stabilized or baseline profile.
+	if wirePolicy.ExplicitNever && nativeConfirmedClaudeCode {
+		helps.ApplyClaudeLegacyDeviceHeaders(r, incomingHeaders, cfg, true, true)
+	} else if stabilizeDeviceProfile {
 		if nativeConfirmedClaudeCode {
 			var errDeviceProfile error
 			deviceProfile, errDeviceProfile = helps.ResolveClaudeDeviceProfileRequired(r.Context(), auth, apiKey, incomingHeaders, cfg)
@@ -1663,8 +1667,6 @@ func applyClaudeHeadersWithNativeProfile(
 		} else {
 			helps.ApplyClaudeDefaultDeviceProfileHeaders(r, cfg)
 		}
-	} else if wirePolicy.ExplicitNever && nativeConfirmedClaudeCode {
-		helps.ApplyClaudeLegacyDeviceHeaders(r, incomingHeaders, cfg, true, true)
 	} else {
 		helps.ApplyClaudeLegacyDeviceHeaders(r, incomingHeaders, cfg, nativeConfirmedClaudeCode)
 	}
