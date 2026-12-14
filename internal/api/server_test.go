@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2974,6 +2975,83 @@ func TestHomeCodexModels_MaxContextLength(t *testing.T) {
 	}
 }
 
+func TestHomeCodexModels_InputModalities(t *testing.T) {
+	entries, errDecode := decodeHomeModels([]byte(`{
+		"codex": [
+			{"id": "gpt-6.3-astra", "supportedInputModalities": ["text", "image", "audio"]},
+			{"id": "shared-astra", "supportedInputModalities": ["text", "image", "audio"]},
+			{"id": "partial-astra", "supportedInputModalities": ["text", "image", "audio"]},
+			{"id": "undeclared-mixed-astra", "name": "gpt-6.3-astra"}
+		],
+		"copilot": [
+			{"id": "shared-astra", "supportedInputModalities": ["text", "image"]},
+			{"id": "partial-astra"},
+			{"id": "undeclared-mixed-astra", "name": "gpt-6.3-astra"},
+			{"id": "copilot-only-undeclared-astra", "name": "gpt-6.3-astra"}
+		]
+	}`))
+	if errDecode != nil {
+		t.Fatalf("decodeHomeModels error = %v", errDecode)
+	}
+
+	formatted := make(map[string]map[string]any, len(entries))
+	for _, entry := range entries {
+		formatted[entry.id] = formatHomeCodexModel(entry)
+	}
+
+	if got, ok := formatted["gpt-6.3-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image", "audio"}) {
+		t.Fatalf("gpt-6.3-astra supportedInputModalities = %#v, want [text image audio]", formatted["gpt-6.3-astra"]["supportedInputModalities"])
+	}
+	if got, ok := formatted["shared-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("shared-astra supportedInputModalities = %#v, want [text image]", formatted["shared-astra"]["supportedInputModalities"])
+	}
+	if got, ok := formatted["partial-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("partial-astra supportedInputModalities = %#v, want [text image]", formatted["partial-astra"]["supportedInputModalities"])
+	}
+	if got, ok := formatted["undeclared-mixed-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("undeclared-mixed-astra supportedInputModalities = %#v, want [text image]", formatted["undeclared-mixed-astra"]["supportedInputModalities"])
+	}
+	if got, ok := formatted["copilot-only-undeclared-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("copilot-only-undeclared-astra supportedInputModalities = %#v, want [text image]", formatted["copilot-only-undeclared-astra"]["supportedInputModalities"])
+	}
+
+	aliasedEntries, errAliased := decodeHomeModels([]byte(`{
+		"codex": [
+			{"id": "gpt-6.3-astra", "name": "custom-unknown-model"}
+		]
+	}`))
+	if errAliased != nil || len(aliasedEntries) != 1 {
+		t.Fatalf("decodeHomeModels aliased = %+v, err = %v", aliasedEntries, errAliased)
+	}
+	aliasedFormatted := formatHomeCodexModel(aliasedEntries[0])
+	if got, ok := aliasedFormatted["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("aliased undeclared codex supportedInputModalities = %#v, want [text image]", aliasedFormatted["supportedInputModalities"])
+	}
+
+	crossChannelEntries, errCross := decodeHomeModels([]byte(`{
+		"codex": [
+			{"id": "gemini-2.5-pro"}
+		]
+	}`))
+	if errCross != nil || len(crossChannelEntries) != 1 {
+		t.Fatalf("decodeHomeModels crossChannel = %+v, err = %v", crossChannelEntries, errCross)
+	}
+	crossFormatted := formatHomeCodexModel(crossChannelEntries[0])
+	if got, ok := crossFormatted["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("cross-channel undeclared codex supportedInputModalities = %#v, want [text image]", crossFormatted["supportedInputModalities"])
+	}
+
+	resp := codexmodels.BuildResponseForClient([]map[string]any{formatted["gpt-6.3-astra"]}, nil, false, "0.177.4")
+	models, okModels := resp["models"].([]map[string]any)
+	if !okModels || len(models) != 1 {
+		t.Fatalf("models = %#v, want 1 model", resp["models"])
+	}
+	mods, okMods := models[0]["input_modalities"].([]any)
+	if !okMods || len(mods) != 3 || mods[0] != "text" || mods[1] != "image" || mods[2] != "audio" {
+		t.Fatalf("gpt-6.3-astra input_modalities = %#v, want [text image audio]", models[0]["input_modalities"])
+	}
+}
+
 func TestHomeCodexModels_OAuthSettingsChannelIsolation(t *testing.T) {
 	cfg := &proxyconfig.Config{
 		OAuthSettings: map[string][]proxyconfig.OAuthModelSetting{
@@ -3119,6 +3197,58 @@ func TestUpdateClientsContext_AntigravityConnectionPoolPurgesTransports(t *testi
 
 	if got := executor.AntigravityTransportsLen(); got != 0 {
 		t.Fatalf("AntigravityTransportsLen() after reload = %d, want 0", got)
+	}
+}
+
+func TestUpdateClientsContext_MetaConnectionPoolPurgesTransports(t *testing.T) {
+	server := newTestServer(t)
+
+	enabled := true
+	disabled := false
+
+	cfg1 := *server.cfg
+	cfg1.Meta.ConnectionPool.Enabled = &enabled
+	cfg1.Meta.ConnectionPool.IdleConnTimeout = "90s"
+	server.oldConfigYaml, _ = yaml.Marshal(&cfg1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	testAuth := &auth.Auth{
+		ID:       "hot-reload-meta-auth",
+		Provider: "meta",
+		Attributes: map[string]string{
+			"base_url": srv.URL,
+			"api_key":  "LLM|hot-reload-meta-token",
+		},
+	}
+	exec := executor.NewMetaExecutor(&cfg1)
+	req, errReq := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/muse-code/config", nil)
+	if errReq != nil {
+		t.Fatalf("NewRequestWithContext() error = %v", errReq)
+	}
+	resp, errDo := exec.HttpRequest(context.Background(), testAuth, req)
+	if errDo != nil {
+		t.Fatalf("HttpRequest() error = %v", errDo)
+	}
+	_ = resp.Body.Close()
+
+	if runtimehelps.MetaTransportsLen() == 0 {
+		t.Fatal("expected Meta transports to be cached before hot reload")
+	}
+
+	cfg2 := cfg1
+	cfg2.Meta.ConnectionPool.Enabled = &disabled
+	cfg2.Meta.ConnectionPool.IdleConnTimeout = "30s"
+
+	if ok := server.UpdateClientsContext(context.Background(), &cfg2); !ok {
+		t.Fatal("UpdateClientsContext returned false")
+	}
+
+	if got := runtimehelps.MetaTransportsLen(); got != 0 {
+		t.Fatalf("MetaTransportsLen() after reload = %d, want 0", got)
 	}
 }
 
@@ -3563,7 +3693,7 @@ func TestHomeApplyPatchCapabilityForModel(t *testing.T) {
 	}
 }
 
-// newHomeCatalogClient serves the existing Home models protocol without new metadata.
+// newHomeCatalogClient serves a model catalog and a Decisions-capable scheduler config.
 func newHomeCatalogClient(t *testing.T, payload string) *home.Client {
 	t.Helper()
 	listener, errListen := net.Listen("tcp", "127.0.0.1:0")
@@ -3605,6 +3735,11 @@ func newHomeCatalogClient(t *testing.T, payload string) *home.Client {
 							t.Error("invalid Home GET request")
 							return
 						}
+						if string(args[1]) == "config" {
+							const config = "home-decisions: true\n"
+							response = fmt.Sprintf("$%d\r\n%s\r\n", len(config), config)
+							break
+						}
 						if errUnmarshal := json.Unmarshal(args[1], &request); errUnmarshal != nil || request.Type != "models" {
 							t.Errorf("unexpected Home request %q: %v", args[1], errUnmarshal)
 							return
@@ -3636,6 +3771,78 @@ func newHomeCatalogClient(t *testing.T, payload string) *home.Client {
 		connections.Wait()
 	})
 	return client
+}
+
+func TestHomePiModelsDecisions(t *testing.T) {
+	server := newTestServer(t)
+	server.cfg.Home.Enabled = true
+	// Register the production list and detail routes without the heartbeat middleware.
+	server.engine = gin.New()
+	server.setupRoutes()
+	client := newHomeCatalogClient(t, `{
+		"custom":[{"id":"shared"},{"id":"legacy-decisions"},{"id":"chat","supports_decisions":false}],
+		"partner":[{"id":"shared","supports_decisions":true},
+			{"id":"tenant/grok-tts(high)","supports_decisions":true},
+			{"id":"gpt-image-2","supports_decisions":true}],
+		"third-party":[{"id":"shared","supports_decisions":false}],
+		"codex":[{"id":"gpt-5.5","native_capabilities":{"web_search":true}}]
+	}`)
+	previousHome := home.Current()
+	home.SetCurrent(client)
+	t.Cleanup(func() { home.SetCurrent(previousHome) })
+	get := func(path string) ojson.Result {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer test-key")
+		recorder := httptest.NewRecorder()
+		server.engine.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("GET %s: HTTP %d: %s", path, recorder.Code, recorder.Body.String())
+		}
+		return ojson.Parse(recorder.Body.String())
+	}
+	const pi = "/v1/models?client_version=pi"
+	const shared = `models.#(slug=="shared")`
+	if get(pi).Get(shared + ".supports_decisions").Exists() {
+		t.Fatal("advertised Decisions before Home scheduler negotiation")
+	}
+	if _, errConfig := client.GetConfig(t.Context()); errConfig != nil {
+		t.Fatal(errConfig)
+	}
+	for _, tc := range []struct {
+		path, entry string
+		want        bool
+	}{
+		{pi, shared, true},
+		{pi + "&client_version=cpa", shared, true},
+		{pi, `models.#(slug=="legacy-decisions")`, false},
+		{pi, `models.#(slug=="chat")`, false},
+		{pi, `models.#(slug=="tenant/grok-tts(high)")`, false},
+		{pi, `models.#(slug=="gpt-image-2")`, false},
+		{"/v1/models?client_version=PI", shared, false},
+		{"/v1/models?client_version=", shared, false},
+		{"/v1/models?client_version=0.171.0", shared, false},
+		{"/v1/models?client_version=cpa", shared, false},
+		{"/v1/models", `data.#(id=="shared")`, false},
+		{"/v1/models/shared?client_version=pi", "", false},
+	} {
+		model := get(tc.path)
+		if tc.entry != "" {
+			model = model.Get(tc.entry)
+		} else if model.Get("slug").String() != "shared" {
+			t.Fatalf("GET %s did not return the shared model detail", tc.path)
+		}
+		if model.Get("cpa_capabilities.decisions").Exists() {
+			t.Errorf("GET %s %s contains the legacy cpa_capabilities.decisions field", tc.path, tc.entry)
+		}
+		flag := model.Get("supports_decisions")
+		if !model.Exists() || flag.Exists() != tc.want || (tc.want && flag.Type != ojson.True) {
+			t.Errorf("GET %s %s: model present = %t, supports_decisions = %q, want advertised = %t", tc.path, tc.entry, model.Exists(), flag.Raw, tc.want)
+		}
+	}
+	if flag := get("/v1/models?client_version=cpa").Get(`models.#(slug=="gpt-5.5").cpa_capabilities.web_search`); flag.Type != ojson.True {
+		t.Errorf("cpa web_search = %q, want true", flag.Raw)
+	}
 }
 
 func TestModelsWithClientVersionHomeApplyPatchRouting(t *testing.T) {
