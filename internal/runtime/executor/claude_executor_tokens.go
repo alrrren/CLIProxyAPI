@@ -11,7 +11,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
-	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -39,8 +39,8 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	to := sdktranslator.FromString("claude")
 	// Local estimation sends nothing upstream, so in-place system turns gain no
 	// cache benefit; keep the top-level shape its request validation accepts.
-	if from == sdktranslator.FormatOpenAIResponse {
-		ctx = responsesclaude.WithTopLevelSystemItems(ctx, true)
+	if from == sdktranslator.FormatOpenAIResponse || from == sdktranslator.FormatOpenAI {
+		ctx = translatorcommon.WithClaudeTopLevelSystemItems(ctx, true)
 	}
 
 	originalPayload := req.Payload
@@ -262,6 +262,7 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 	if alignCLICountTokensShape {
 		stripClaudeCodeAttributionSystemDoc(doc)
 	}
+	stripEmptyAnthropicTextBlocksDoc(doc, baseURL)
 	stripPromptCacheOptionsDoc(doc)
 	// Runs on the finished body: payload rules can rewrite model and messages
 	// long after translation, so an earlier check would not describe the request

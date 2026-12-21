@@ -197,11 +197,11 @@ func TestPayloadBarrierClaudeNativeHeadersFollowFinalIdentity(t *testing.T) {
 	const callerTimeout = "300"
 	for _, method := range []string{"Execute", "ExecuteStream"} {
 		for _, tc := range []struct {
-			name, wantUA, wantPackage, wantTimeout string
-			filterIdentity                         bool
+			name, wantUA, wantPackage, wantTimeout, wantClass string
+			filterIdentity                                    bool
 		}{
-			{name: "intact", wantUA: callerUA, wantPackage: callerPackage, wantTimeout: callerTimeout},
-			{name: "filtered", filterIdentity: true, wantUA: "claude-cli/2.1.321 (external, cli)", wantPackage: "0.128.0", wantTimeout: "600"},
+			{name: "intact", wantUA: callerUA, wantPackage: callerPackage, wantTimeout: callerTimeout, wantClass: "main"},
+			{name: "filtered", filterIdentity: true, wantUA: "claude-cli/2.1.351 (external, cli)", wantPackage: "0.128.0", wantTimeout: "600", wantClass: ""},
 		} {
 			t.Run(method+"/"+tc.name, func(t *testing.T) {
 				cfg := &config.Config{}
@@ -232,6 +232,7 @@ func TestPayloadBarrierClaudeNativeHeadersFollowFinalIdentity(t *testing.T) {
 						"X-App":                       {"cli"},
 						"Anthropic-Beta":              {"claude-code-20250219"},
 						"X-Claude-Code-Session-Id":    {"11111111-2222-4333-8444-555555555555"},
+						"X-Claude-1P-Request-Class":   {"main"},
 						"X-Stainless-Package-Version": {callerPackage},
 						"X-Stainless-Timeout":         {callerTimeout},
 					},
@@ -249,8 +250,9 @@ func TestPayloadBarrierClaudeNativeHeadersFollowFinalIdentity(t *testing.T) {
 					"User-Agent":                  tc.wantUA,
 					"X-Stainless-Package-Version": tc.wantPackage,
 					"X-Stainless-Timeout":         tc.wantTimeout,
+					"X-Claude-1P-Request-Class":   tc.wantClass,
 				} {
-					if got := headers.Get(header); got != want {
+					if got := helps.HeaderValueCaseInsensitive(headers, header); got != want {
 						t.Errorf("upstream %s = %q, want %q", header, got, want)
 					}
 				}
