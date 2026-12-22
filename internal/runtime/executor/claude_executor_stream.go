@@ -314,7 +314,8 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	// the CLI baseline there while keeping helper and streaming negotiation.
 	finalDetection := helps.DetectClaudeCodeRequest(incomingHeaders, bodyForUpstream, false, e.cfg)
 	nativeHeaderConfirmation := confirmedClaudeCode && !cloaked &&
-		(finalDetection.Confirmed || (wirePolicy.ExplicitNever && finalDetection.ConfirmedShape))
+		((claudeCodeDetection.Confirmed && finalDetection.Confirmed) ||
+			(wirePolicy.ExplicitNever && finalDetection.ConfirmedShape))
 	if errHeaders := applyClaudeHeadersWithDeviceProfile(
 		httpReq,
 		auth,

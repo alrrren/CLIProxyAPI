@@ -195,13 +195,42 @@ func TestPayloadBarrierClaudeNativeHeadersFollowFinalIdentity(t *testing.T) {
 	const callerUA = "claude-cli/2.1.345 (external, cli)"
 	const callerPackage = "0.130.0"
 	const callerTimeout = "300"
+	const callerDispatchID = "caller-dispatch-id"
+	const callerPromptID = "caller-prompt-id"
 	for _, method := range []string{"Execute", "ExecuteStream"} {
 		for _, tc := range []struct {
-			name, wantUA, wantPackage, wantTimeout, wantClass string
-			filterIdentity                                    bool
+			name, wantUA, wantPackage, wantTimeout, wantClass, wantDispatchID, wantPromptID string
+			omitIdentity, filterIdentity                                                    bool
 		}{
-			{name: "intact", wantUA: callerUA, wantPackage: callerPackage, wantTimeout: callerTimeout, wantClass: "main"},
-			{name: "filtered", filterIdentity: true, wantUA: "claude-cli/2.1.354 (external, cli)", wantPackage: "0.128.0", wantTimeout: "600", wantClass: ""},
+			{
+				name:           "intact",
+				wantUA:         callerUA,
+				wantPackage:    callerPackage,
+				wantTimeout:    callerTimeout,
+				wantClass:      "main",
+				wantDispatchID: callerDispatchID,
+				wantPromptID:   callerPromptID,
+			},
+			{
+				name:           "filtered",
+				filterIdentity: true,
+				wantUA:         "claude-cli/2.1.354 (external, cli)",
+				wantPackage:    "0.128.0",
+				wantTimeout:    "600",
+				wantClass:      "",
+				wantDispatchID: "",
+				wantPromptID:   "",
+			},
+			{
+				name:           "missing_identity",
+				omitIdentity:   true,
+				wantUA:         "claude-cli/2.1.354 (external, cli)",
+				wantPackage:    "0.128.0",
+				wantTimeout:    "600",
+				wantClass:      "",
+				wantDispatchID: "",
+				wantPromptID:   "",
+			},
 		} {
 			t.Run(method+"/"+tc.name, func(t *testing.T) {
 				cfg := &config.Config{}
@@ -213,8 +242,10 @@ func TestPayloadBarrierClaudeNativeHeadersFollowFinalIdentity(t *testing.T) {
 				}
 				stream := method == "ExecuteStream"
 				doc := ojson.NewDocString(`{"model":"claude-opus-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
-				if errSet := doc.Set("metadata.user_id", userID); errSet != nil {
-					t.Fatal(errSet)
+				if !tc.omitIdentity {
+					if errSet := doc.Set("metadata.user_id", userID); errSet != nil {
+						t.Fatal(errSet)
+					}
 				}
 				if errSet := doc.Set("stream", stream); errSet != nil {
 					t.Fatal(errSet)
@@ -233,24 +264,35 @@ func TestPayloadBarrierClaudeNativeHeadersFollowFinalIdentity(t *testing.T) {
 						"Anthropic-Beta":              {"claude-code-20250219"},
 						"X-Claude-Code-Session-Id":    {"11111111-2222-4333-8444-555555555555"},
 						"X-Claude-1P-Request-Class":   {"main"},
+						"Anthropic-Dispatch-Id":       {callerDispatchID},
+						"X-Claude-Code-Prompt-Id":     {callerPromptID},
 						"X-Stainless-Package-Version": {callerPackage},
 						"X-Stainless-Timeout":         {callerTimeout},
 					},
 				}
 				body, headers := captureClaudeIssue7000(t, NewClaudeExecutor(cfg), auth, req, opts, method)
 				identity := ojson.GetBytes(body, "metadata.user_id")
-				if tc.filterIdentity {
+				switch {
+				case tc.filterIdentity:
 					if identity.Exists() {
 						t.Errorf("filtered metadata.user_id = %s, want absent", identity.Raw)
 					}
-				} else if got := identity.String(); got != userID {
-					t.Errorf("metadata.user_id = %q, want %q", got, userID)
+				case tc.omitIdentity:
+					if !identity.Exists() || identity.String() == "" || identity.String() == userID {
+						t.Errorf("synthesized metadata.user_id = %s, want non-empty proxy identity", identity.Raw)
+					}
+				default:
+					if got := identity.String(); got != userID {
+						t.Errorf("metadata.user_id = %q, want %q", got, userID)
+					}
 				}
 				for header, want := range map[string]string{
 					"User-Agent":                  tc.wantUA,
 					"X-Stainless-Package-Version": tc.wantPackage,
 					"X-Stainless-Timeout":         tc.wantTimeout,
 					"X-Claude-1P-Request-Class":   tc.wantClass,
+					"Anthropic-Dispatch-Id":       tc.wantDispatchID,
+					"X-Claude-Code-Prompt-Id":     tc.wantPromptID,
 				} {
 					if got := helps.HeaderValueCaseInsensitive(headers, header); got != want {
 						t.Errorf("upstream %s = %q, want %q", header, got, want)

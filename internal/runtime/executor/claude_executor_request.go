@@ -1564,11 +1564,11 @@ func applyClaudeHeadersWithDeviceProfile(
 	incomingBetas := strings.TrimSpace(strings.Join(helps.HeaderValuesCaseInsensitive(incomingHeaders, "Anthropic-Beta"), ","))
 	countTokens := r.URL != nil && strings.HasSuffix(r.URL.Path, "/count_tokens")
 	preserveThreadCapabilities := !countTokens && (incomingBetas != "" || len(extraBetas) > 0) && ojson.GetBytesNoCopy(body, "thread").IsObject()
+	// Keep the caller's incoming confirmation decision authoritative: Execute
+	// and ExecuteStream may have synthesized metadata.user_id into body before
+	// calling here, so re-detecting on body must never upgrade an unconfirmed
+	// request into a confirmed one under cloak_mode "never".
 	det := helps.DetectClaudeCodeRequest(incomingHeaders, body, countTokens, cfg)
-	if !confirmedClaudeCode && !wirePolicy.Cloak && wirePolicy.ExplicitNever && !wirePolicy.Uncloak && det.ConfirmedShape {
-		confirmedClaudeCode = true
-		helperProfile = helperProfile || (!det.BetasPresent && !countTokens)
-	}
 	requestedMap := claudeRequestedBetas(incomingBetas, extraBetas)
 	advisorNeeded := requestedMap[claudeAdvisorToolBeta] || claudeBodyHasAdvisorTool(body)
 
@@ -2045,7 +2045,7 @@ func applyClaudeHeadersWithDeviceProfile(
 	} else {
 		helps.ApplyClaudeLegacyDeviceHeaders(r, incomingHeaders, cfg, nativeConfirmedClaudeCode)
 	}
-	if confirmedClaudeCode && det.Confirmed {
+	if nativeConfirmedClaudeCode && det.Confirmed {
 		for name, values := range incomingHeaders {
 			lowerName := strings.ToLower(name)
 			// Keep stabilized pins and explicit-never validation authoritative for software fields.
