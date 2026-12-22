@@ -11,6 +11,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -195,13 +196,42 @@ func TestPayloadBarrierClaudeNativeHeadersFollowFinalIdentity(t *testing.T) {
 	const callerUA = "claude-cli/2.1.345 (external, cli)"
 	const callerPackage = "0.130.0"
 	const callerTimeout = "300"
+	const callerDispatchID = "caller-dispatch-id"
+	const callerPromptID = "caller-prompt-id"
 	for _, method := range []string{"Execute", "ExecuteStream"} {
 		for _, tc := range []struct {
-			name, wantUA, wantPackage, wantTimeout, wantClass string
-			filterIdentity                                    bool
+			name, wantUA, wantPackage, wantTimeout, wantClass, wantDispatchID, wantPromptID string
+			omitIdentity, filterIdentity                                                    bool
 		}{
-			{name: "intact", wantUA: callerUA, wantPackage: callerPackage, wantTimeout: callerTimeout, wantClass: "main"},
-			{name: "filtered", filterIdentity: true, wantUA: "claude-cli/2.1.351 (external, cli)", wantPackage: "0.128.0", wantTimeout: "600", wantClass: ""},
+			{
+				name:           "intact",
+				wantUA:         callerUA,
+				wantPackage:    callerPackage,
+				wantTimeout:    callerTimeout,
+				wantClass:      "main",
+				wantDispatchID: callerDispatchID,
+				wantPromptID:   callerPromptID,
+			},
+			{
+				name:           "filtered",
+				filterIdentity: true,
+				wantUA:         "claude-cli/2.1.354 (external, cli)",
+				wantPackage:    "0.128.0",
+				wantTimeout:    "600",
+				wantClass:      "",
+				wantDispatchID: "",
+				wantPromptID:   "",
+			},
+			{
+				name:           "missing_identity",
+				omitIdentity:   true,
+				wantUA:         "claude-cli/2.1.354 (external, cli)",
+				wantPackage:    "0.128.0",
+				wantTimeout:    "600",
+				wantClass:      "",
+				wantDispatchID: "",
+				wantPromptID:   "",
+			},
 		} {
 			t.Run(method+"/"+tc.name, func(t *testing.T) {
 				cfg := &config.Config{}
@@ -213,8 +243,10 @@ func TestPayloadBarrierClaudeNativeHeadersFollowFinalIdentity(t *testing.T) {
 				}
 				stream := method == "ExecuteStream"
 				doc := ojson.NewDocString(`{"model":"claude-opus-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
-				if errSet := doc.Set("metadata.user_id", userID); errSet != nil {
-					t.Fatal(errSet)
+				if !tc.omitIdentity {
+					if errSet := doc.Set("metadata.user_id", userID); errSet != nil {
+						t.Fatal(errSet)
+					}
 				}
 				if errSet := doc.Set("stream", stream); errSet != nil {
 					t.Fatal(errSet)
@@ -233,24 +265,35 @@ func TestPayloadBarrierClaudeNativeHeadersFollowFinalIdentity(t *testing.T) {
 						"Anthropic-Beta":              {"claude-code-20250219"},
 						"X-Claude-Code-Session-Id":    {"11111111-2222-4333-8444-555555555555"},
 						"X-Claude-1P-Request-Class":   {"main"},
+						"Anthropic-Dispatch-Id":       {callerDispatchID},
+						"X-Claude-Code-Prompt-Id":     {callerPromptID},
 						"X-Stainless-Package-Version": {callerPackage},
 						"X-Stainless-Timeout":         {callerTimeout},
 					},
 				}
 				body, headers := captureClaudeIssue7000(t, NewClaudeExecutor(cfg), auth, req, opts, method)
 				identity := ojson.GetBytes(body, "metadata.user_id")
-				if tc.filterIdentity {
+				switch {
+				case tc.filterIdentity:
 					if identity.Exists() {
 						t.Errorf("filtered metadata.user_id = %s, want absent", identity.Raw)
 					}
-				} else if got := identity.String(); got != userID {
-					t.Errorf("metadata.user_id = %q, want %q", got, userID)
+				case tc.omitIdentity:
+					if !identity.Exists() || identity.String() == "" || identity.String() == userID {
+						t.Errorf("synthesized metadata.user_id = %s, want non-empty proxy identity", identity.Raw)
+					}
+				default:
+					if got := identity.String(); got != userID {
+						t.Errorf("metadata.user_id = %q, want %q", got, userID)
+					}
 				}
 				for header, want := range map[string]string{
 					"User-Agent":                  tc.wantUA,
 					"X-Stainless-Package-Version": tc.wantPackage,
 					"X-Stainless-Timeout":         tc.wantTimeout,
 					"X-Claude-1P-Request-Class":   tc.wantClass,
+					"Anthropic-Dispatch-Id":       tc.wantDispatchID,
+					"X-Claude-Code-Prompt-Id":     tc.wantPromptID,
 				} {
 					if got := helps.HeaderValueCaseInsensitive(headers, header); got != want {
 						t.Errorf("upstream %s = %q, want %q", header, got, want)
@@ -258,6 +301,106 @@ func TestPayloadBarrierClaudeNativeHeadersFollowFinalIdentity(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestPayloadBarrierClaudeShapeOnlyHelperCannotGainNativeHeaders(t *testing.T) {
+	const model = "claude-haiku-5-5"
+	const sessionID = "44444444-5555-4666-8777-888888888888"
+	const userID = `{"account_uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","device_id":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","session_id":"44444444-5555-4666-8777-888888888888"}`
+	const callerUA = "claude-cli/2.1.345 (external, sdk-ts, agent-sdk/0.3.276)"
+	const callerPackage = "0.130.0"
+	const callerRuntimeVersion = "v26.13.0"
+	const callerOS = "Linux"
+	const callerArch = "x64"
+	const callerDispatchID = "shape-dispatch-id"
+	const callerPromptID = "shape-prompt-id"
+
+	reg := registry.GetGlobalRegistry()
+	clientID := t.Name()
+	reg.RegisterClient(clientID, "claude", []*registry.ModelInfo{{
+		ID:                  model,
+		Type:                "claude",
+		MaxCompletionTokens: 1024,
+	}})
+	t.Cleanup(func() { reg.UnregisterClient(clientID) })
+
+	for _, method := range []string{"Execute", "ExecuteStream"} {
+		t.Run(method, func(t *testing.T) {
+			cfg := &config.Config{}
+			stream := method == "ExecuteStream"
+			// Omit max_tokens so incoming detection is shape-only; executor defaulting
+			// adds max_tokens before final detection, which must not grant native headers.
+			doc := ojson.NewDocString(`{"model":"claude-haiku-5-5","system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.304.c80; cc_entrypoint=sdk-ts"},{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK."}],"tools":[],"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}}},"messages":[{"role":"user","content":[{"type":"text","text":"name session"}]}]}`)
+			if errSet := doc.Set("metadata.user_id", userID); errSet != nil {
+				t.Fatal(errSet)
+			}
+			if errSet := doc.Set("stream", stream); errSet != nil {
+				t.Fatal(errSet)
+			}
+			payload := doc.Bytes()
+			incoming := http.Header{
+				"Accept":            {"application/json"},
+				"Accept-Encoding":   {"gzip, deflate, br, zstd"},
+				"Content-Type":      {"application/json"},
+				"User-Agent":        {callerUA},
+				"X-App":             {"cli-bg"},
+				"Anthropic-Version": {"2023-06-01"},
+				"Anthropic-Dangerous-Direct-Browser-Access": {"true"},
+				"Anthropic-Beta":              {"interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,structured-outputs-2025-12-15"},
+				"X-Claude-Code-Session-Id":    {sessionID},
+				"X-Claude-1P-Request-Class":   {"main"},
+				"X-Claude-Code-Request-Class": {"main"},
+				"Anthropic-Dispatch-Id":       {callerDispatchID},
+				"X-Claude-Code-Prompt-Id":     {callerPromptID},
+				"X-Stainless-Lang":            {"js"},
+				"X-Stainless-Runtime":         {"node"},
+				"X-Stainless-Retry-Count":     {"0"},
+				"X-Stainless-Timeout":         {"600"},
+				"X-Stainless-Package-Version": {callerPackage},
+				"X-Stainless-Runtime-Version": {callerRuntimeVersion},
+				"X-Stainless-Os":              {callerOS},
+				"X-Stainless-Arch":            {callerArch},
+			}
+			inDet := helps.DetectClaudeCodeRequest(incoming, payload, false, cfg)
+			if inDet.Confirmed || !inDet.ConfirmedShape {
+				t.Fatalf("incoming detection = {Confirmed:%v ConfirmedShape:%v}, want {false true}", inDet.Confirmed, inDet.ConfirmedShape)
+			}
+
+			auth := claudeNativeHelperOAuthAuth("")
+			auth.Attributes["cloak_mode"] = "never"
+			req := cliproxyexecutor.Request{Model: model, Payload: payload}
+			opts := cliproxyexecutor.Options{
+				Stream:          stream,
+				SourceFormat:    sdktranslator.FormatClaude,
+				OriginalRequest: payload,
+				Headers:         incoming,
+			}
+			body, headers := captureClaudeIssue7000(t, NewClaudeExecutor(cfg), auth, req, opts, method)
+			if ojson.GetBytes(body, "max_tokens").Type != ojson.Number {
+				t.Fatalf("expected executor to default max_tokens; body=%s", body)
+			}
+			finalDet := helps.DetectClaudeCodeRequest(incoming, body, false, cfg)
+			if !finalDet.Confirmed {
+				t.Fatalf("expected final body after max_tokens defaulting to pass strong detection; body=%s", body)
+			}
+
+			for header, want := range map[string]string{
+				"User-Agent":                  "claude-cli/2.1.354 (external, cli)",
+				"X-Stainless-Package-Version": "0.128.0",
+				"X-Stainless-Runtime-Version": "v26.12.1",
+				"X-Stainless-Os":              "MacOS",
+				"X-Stainless-Arch":            "arm64",
+				"X-Claude-1P-Request-Class":   "",
+				"X-Claude-Code-Request-Class": "",
+				"Anthropic-Dispatch-Id":       "",
+				"X-Claude-Code-Prompt-Id":     "",
+			} {
+				if got := helps.HeaderValueCaseInsensitive(headers, header); got != want {
+					t.Errorf("upstream %s = %q, want %q", header, got, want)
+				}
+			}
+		})
 	}
 }
 
