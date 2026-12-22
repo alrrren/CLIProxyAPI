@@ -201,7 +201,7 @@ func TestPayloadBarrierClaudeNativeHeadersFollowFinalIdentity(t *testing.T) {
 			filterIdentity                                    bool
 		}{
 			{name: "intact", wantUA: callerUA, wantPackage: callerPackage, wantTimeout: callerTimeout, wantClass: "main"},
-			{name: "filtered", filterIdentity: true, wantUA: "claude-cli/2.1.351 (external, cli)", wantPackage: "0.128.0", wantTimeout: "600", wantClass: ""},
+			{name: "filtered", filterIdentity: true, wantUA: "claude-cli/2.1.354 (external, cli)", wantPackage: "0.128.0", wantTimeout: "600", wantClass: ""},
 		} {
 			t.Run(method+"/"+tc.name, func(t *testing.T) {
 				cfg := &config.Config{}
