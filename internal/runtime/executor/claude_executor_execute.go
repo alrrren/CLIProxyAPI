@@ -319,9 +319,11 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	// stays confirmed because the header writer's own weak path already sends
 	// the CLI baseline there while keeping helper and streaming negotiation.
 	finalDetection := helps.DetectClaudeCodeRequest(incomingHeaders, bodyForUpstream, false, e.cfg)
-	nativeHeaderConfirmation := confirmedClaudeCode && !cloaked &&
+	effectiveHeaderConfirmation := confirmedClaudeCode && !cloaked &&
 		((claudeCodeDetection.Confirmed && finalDetection.Confirmed) ||
 			(wirePolicy.ExplicitNever && finalDetection.ConfirmedShape))
+	strongNativeHeaderConfirmation := confirmedClaudeCode && !cloaked &&
+		claudeCodeDetection.Confirmed && finalDetection.Confirmed
 	if errHeaders := applyClaudeHeadersWithDeviceProfile(
 		httpReq,
 		auth,
@@ -331,7 +333,8 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 		bodyForUpstream,
 		e.cfg,
 		incomingHeaders,
-		nativeHeaderConfirmation,
+		effectiveHeaderConfirmation,
+		strongNativeHeaderConfirmation,
 		claudeCodeDetection.HelperProfile,
 		stabilizedProfile,
 		claudeSessionID,

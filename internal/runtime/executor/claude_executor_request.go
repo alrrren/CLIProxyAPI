@@ -1488,6 +1488,7 @@ func applyClaudeHeadersWithNativeProfile(
 		cfg,
 		incomingHeaders,
 		confirmedClaudeCode,
+		confirmedClaudeCode,
 		helperProfile,
 		nil,
 		sessionIDs...,
@@ -1504,6 +1505,7 @@ func applyClaudeHeadersWithDeviceProfile(
 	cfg *config.Config,
 	incomingHeaders http.Header,
 	confirmedClaudeCode bool,
+	nativeConfirmed bool,
 	helperProfile bool,
 	resolvedProfile *helps.ClaudeDeviceProfile,
 	sessionIDs ...string,
@@ -1532,6 +1534,7 @@ func applyClaudeHeadersWithDeviceProfile(
 	wirePolicy, cloakSettings := resolveClaudeWirePolicy(cfg, auth, apiKey, confirmedClaudeCode)
 	if wirePolicy.Uncloak {
 		confirmedClaudeCode = false
+		nativeConfirmed = false
 		helperProfile = false
 		sessionIDs = nil
 	}
@@ -1872,7 +1875,7 @@ func applyClaudeHeadersWithDeviceProfile(
 	// for a strongly confirmed native request, so a shape-only caller under
 	// cloak_mode "never" receives the CLI baseline like any unconfirmed client.
 	weaklyConfirmed := !det.Confirmed && !wirePolicy.Cloak && wirePolicy.ExplicitNever && !wirePolicy.Uncloak && det.ConfirmedShape
-	nativeConfirmedClaudeCode := confirmedClaudeCode && !weaklyConfirmed
+	nativeConfirmedClaudeCode := confirmedClaudeCode && nativeConfirmed && !weaklyConfirmed
 	identityHeader := func(name, fallback string) {
 		if nativeConfirmedClaudeCode {
 			misc.EnsureHeader(r.Header, incomingHeaders, name, fallback)
