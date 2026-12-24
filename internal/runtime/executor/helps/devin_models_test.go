@@ -21,6 +21,16 @@ func TestResolveDevinChatModelUID(t *testing.T) {
 			want:     "claude-fable-5-1-max",
 		},
 		{
+			name:     "direct gemini-helium-minimal unchanged",
+			rawModel: "gemini-helium-minimal",
+			want:     "gemini-helium-minimal",
+		},
+		{
+			name:     "devin/gemini-helium-minimal strips only the prefix",
+			rawModel: "devin/gemini-helium-minimal",
+			want:     "gemini-helium-minimal",
+		},
+		{
 			name:     "direct swe-2-flash-high unchanged",
 			rawModel: "swe-2-flash-high",
 			want:     "swe-2-flash-high",

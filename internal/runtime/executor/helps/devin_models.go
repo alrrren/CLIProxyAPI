@@ -11,6 +11,7 @@ import (
 // knownDevinSuffixes lists recognized model uid suffixes.
 var knownDevinSuffixes = []string{
 	"-none",
+	"-minimal",
 	"-low",
 	"-medium",
 	"-high",
