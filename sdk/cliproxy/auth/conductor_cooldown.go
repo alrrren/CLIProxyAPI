@@ -595,7 +595,7 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 		preLoadBaselines[id] = restoreAuthBaseline{
 			credentialVersion: auth.CredentialVersion,
 			registrationEpoch: auth.RegistrationEpoch,
-			lastRefreshedAt:   auth.LastRefreshedAt,
+			lastRefreshedAt:   auth.EffectiveLastRefreshedAt(),
 		}
 	}
 	m.mu.RUnlock()
@@ -626,7 +626,7 @@ func (m *Manager) RestoreCooldownStates(ctx context.Context) error {
 		}
 		return auth.CredentialVersion != base.credentialVersion ||
 			auth.RegistrationEpoch != base.registrationEpoch ||
-			!auth.LastRefreshedAt.Equal(base.lastRefreshedAt)
+			!auth.EffectiveLastRefreshedAt().Equal(base.lastRefreshedAt)
 	}
 	for _, record := range records {
 		if strings.TrimSpace(record.Model) == "" {
@@ -780,8 +780,230 @@ func (m *Manager) restoreCooldownRecordWithOptionsLocked(record CooldownStateRec
 	return restoreCredentialCooldown(auth, record, now, refreshedOrReplaced, m.cooldownDisabledForAuth(auth), false)
 }
 
+func isAntigravityCooldownProvider(auth *Auth, record CooldownStateRecord) bool {
+	if key := executorKeyFromAuth(auth); key != "" {
+		return key == "antigravity"
+	}
+	return strings.EqualFold(strings.TrimSpace(record.Provider), "antigravity")
+}
+
+func isAntigravityTransientNotFoundResultError(err *Error) bool {
+	if err == nil || isModelSupportResultError(err) || isForceCooldownError(err) {
+		return false
+	}
+	status := statusCodeFromResult(err)
+	if status != http.StatusNotFound {
+		return false
+	}
+	return antigravity.IsAntigravityTransientNotFoundError(status, []byte(err.Message))
+}
+
+func clampDeadlineToMax(deadline, maxDeadline, now time.Time) time.Time {
+	if !deadline.After(now) || !maxDeadline.After(now) {
+		return time.Time{}
+	}
+	if deadline.After(maxDeadline) {
+		return maxDeadline
+	}
+	return deadline
+}
+
+func stripPersistedAntigravityTransientNotFoundShadow(record CooldownStateRecord, now time.Time) (CooldownStateRecord, bool) {
+	shadow := record.IndependentState
+	if shadow == nil {
+		return record, false
+	}
+	shadowHasTransient := record.IndependentTransientNotFoundUntil.After(now) || isAntigravityTransientNotFoundResultError(shadow.LastError)
+	if !shadowHasTransient {
+		return record, false
+	}
+
+	var (
+		survivingDeadline time.Time
+		survivingNonQuota time.Time
+		survivingErr      *Error
+	)
+	if record.IndependentNonTransientNotFoundUntil.After(now) {
+		survivingDeadline = laterTime(survivingDeadline, record.IndependentNonTransientNotFoundUntil)
+		survivingNonQuota = laterTime(survivingNonQuota, record.IndependentNonTransientNotFoundUntil)
+		if record.IndependentNonTransientNotFoundError != nil && !isAntigravityTransientNotFoundResultError(record.IndependentNonTransientNotFoundError) {
+			survivingErr = cloneError(record.IndependentNonTransientNotFoundError)
+		}
+	}
+	if indepForce := recordIndependentForceUntil(record); indepForce.After(now) {
+		survivingDeadline = laterTime(survivingDeadline, indepForce)
+		if !record.IndependentQuotaForceCooldownUntil.Equal(indepForce) {
+			survivingNonQuota = laterTime(survivingNonQuota, indepForce)
+		}
+	}
+	if record.IndependentQuotaForceCooldownUntil.After(now) {
+		survivingDeadline = laterTime(survivingDeadline, record.IndependentQuotaForceCooldownUntil)
+	}
+	if shadow.Quota.Exceeded {
+		qUntil := shadow.Quota.NextRecoverAt
+		if qUntil.IsZero() {
+			qUntil = shadow.NextRetryAfter
+		}
+		if qUntil.After(now) {
+			survivingDeadline = laterTime(survivingDeadline, qUntil)
+		}
+	}
+
+	stripped := record
+	stripped.IndependentTransientNotFoundUntil = time.Time{}
+	if !survivingDeadline.After(now) {
+		stripped.IndependentState = nil
+		stripped.IndependentCooldownSignals = nil
+		stripped.IndependentForceCooldownUntil = time.Time{}
+		stripped.IndependentQuotaForceCooldownUntil = time.Time{}
+		stripped.IndependentNonQuotaCooldownUntil = time.Time{}
+		stripped.IndependentNonCapacityCooldownUntil = time.Time{}
+		stripped.IndependentNonAuthNonQuotaCooldownUntil = time.Time{}
+		stripped.IndependentNonAuthNonCapacityCooldownUntil = time.Time{}
+		stripped.IndependentNonTransientNotFoundUntil = time.Time{}
+		stripped.IndependentNonTransientNotFoundError = nil
+		return stripped, true
+	}
+
+	cleanShadow := shadow.cloneShallow()
+	cleanShadow.NextRetryAfter = survivingDeadline
+	cleanShadow.transientNotFoundUntil = time.Time{}
+	if cleanShadow.Quota.Exceeded && !cleanShadow.Quota.NextRecoverAt.IsZero() && !cleanShadow.Quota.NextRecoverAt.After(now) {
+		cleanShadow.Quota = QuotaState{}
+	}
+	if survivingErr != nil {
+		cleanShadow.LastError = cloneError(survivingErr)
+	} else if isAntigravityTransientNotFoundResultError(cleanShadow.LastError) {
+		cleanShadow.LastError = nil
+	}
+	cleanShadow.StatusMessage = cooldownReason("", cleanShadow.Quota, cleanShadow.LastError)
+	if cleanShadow.NonQuota != nil && isAntigravityTransientNotFoundResultError(cleanShadow.NonQuota.Error) {
+		if survivingErr != nil {
+			nq := cleanShadow.NonQuota.clone()
+			nq.Error = cloneError(survivingErr)
+			cleanShadow.NonQuota = nq
+		} else if !cleanShadow.NonQuota.ForceUntil.After(now) && !cleanShadow.NonQuota.Challenge.NextRecoverAt.After(now) {
+			cleanShadow.NonQuota = nil
+		} else {
+			nq := cleanShadow.NonQuota.clone()
+			nq.Error = nil
+			cleanShadow.NonQuota = nq
+		}
+	}
+	stripped.IndependentState = cleanShadow
+	stripped.IndependentNonQuotaCooldownUntil = clampDeadlineToMax(stripped.IndependentNonQuotaCooldownUntil, survivingNonQuota, now)
+	stripped.IndependentNonCapacityCooldownUntil = clampDeadlineToMax(stripped.IndependentNonCapacityCooldownUntil, survivingNonQuota, now)
+	stripped.IndependentNonAuthNonQuotaCooldownUntil = clampDeadlineToMax(stripped.IndependentNonAuthNonQuotaCooldownUntil, survivingNonQuota, now)
+	stripped.IndependentNonAuthNonCapacityCooldownUntil = clampDeadlineToMax(stripped.IndependentNonAuthNonCapacityCooldownUntil, survivingNonQuota, now)
+	return stripped, true
+}
+
+func stripPersistedAntigravityTransientNotFoundLayer(auth *Auth, record CooldownStateRecord, now time.Time) (CooldownStateRecord, bool) {
+	if !isAntigravityCooldownProvider(auth, record) {
+		return record, true
+	}
+
+	stripped, strippedShadow := stripPersistedAntigravityTransientNotFoundShadow(record, now)
+	outerHasTransient := stripped.TransientNotFoundUntil.After(now) || isAntigravityTransientNotFoundResultError(stripped.LastError)
+	if !outerHasTransient && !strippedShadow {
+		return stripped, true
+	}
+
+	var (
+		survivingDeadline time.Time
+		survivingNonQuota time.Time
+		survivingErr      *Error
+	)
+	if stripped.NonTransientNotFoundUntil.After(now) {
+		survivingDeadline = laterTime(survivingDeadline, stripped.NonTransientNotFoundUntil)
+		survivingNonQuota = laterTime(survivingNonQuota, stripped.NonTransientNotFoundUntil)
+		if stripped.NonTransientNotFoundError != nil && !isAntigravityTransientNotFoundResultError(stripped.NonTransientNotFoundError) {
+			survivingErr = cloneError(stripped.NonTransientNotFoundError)
+		}
+	}
+	if stripped.IndependentState != nil && stripped.IndependentState.NextRetryAfter.After(now) {
+		survivingDeadline = laterTime(survivingDeadline, stripped.IndependentState.NextRetryAfter)
+		if stripped.IndependentNonQuotaCooldownUntil.After(now) {
+			survivingNonQuota = laterTime(survivingNonQuota, stripped.IndependentNonQuotaCooldownUntil)
+		}
+	}
+	if outerForce := recordOuterForceUntil(stripped); outerForce.After(now) {
+		survivingDeadline = laterTime(survivingDeadline, outerForce)
+		if !stripped.QuotaForceCooldownUntil.Equal(outerForce) {
+			survivingNonQuota = laterTime(survivingNonQuota, outerForce)
+		}
+	}
+	if stripped.QuotaForceCooldownUntil.After(now) {
+		survivingDeadline = laterTime(survivingDeadline, stripped.QuotaForceCooldownUntil)
+	}
+	if stripped.Quota.Exceeded {
+		qUntil := stripped.Quota.NextRecoverAt
+		if qUntil.IsZero() {
+			qUntil = stripped.NextRetryAfter
+		}
+		if qUntil.After(now) {
+			survivingDeadline = laterTime(survivingDeadline, qUntil)
+		}
+	}
+	if strings.TrimSpace(stripped.Model) == "" {
+		for _, credDeadline := range []time.Time{
+			stripped.CredentialRetryAfter,
+			stripped.AuthCredentialRebindUntil,
+			stripped.NonAuthCredentialRetryAfter,
+			stripped.NonAuthCredentialRebindUntil,
+		} {
+			if credDeadline.After(now) {
+				survivingDeadline = laterTime(survivingDeadline, credDeadline)
+				survivingNonQuota = laterTime(survivingNonQuota, credDeadline)
+			}
+		}
+		if survivingErr == nil && stripped.NonAuthCredentialLastError != nil && !isAntigravityTransientNotFoundResultError(stripped.NonAuthCredentialLastError) {
+			survivingErr = cloneError(stripped.NonAuthCredentialLastError)
+		}
+	}
+
+	if !survivingDeadline.After(now) {
+		return CooldownStateRecord{}, false
+	}
+
+	stripped.TransientNotFoundUntil = time.Time{}
+	stripped.NextRetryAfter = survivingDeadline
+	stripped.NonQuotaCooldownUntil = clampDeadlineToMax(stripped.NonQuotaCooldownUntil, survivingNonQuota, now)
+	stripped.NonCapacityCooldownUntil = clampDeadlineToMax(stripped.NonCapacityCooldownUntil, survivingNonQuota, now)
+	stripped.NonAuthNonQuotaCooldownUntil = clampDeadlineToMax(stripped.NonAuthNonQuotaCooldownUntil, survivingNonQuota, now)
+	stripped.NonAuthNonCapacityCooldownUntil = clampDeadlineToMax(stripped.NonAuthNonCapacityCooldownUntil, survivingNonQuota, now)
+	if stripped.Quota.Exceeded && !stripped.Quota.NextRecoverAt.IsZero() && !stripped.Quota.NextRecoverAt.After(now) {
+		stripped.Quota = QuotaState{}
+	}
+	if survivingErr != nil {
+		stripped.LastError = survivingErr
+	} else if isAntigravityTransientNotFoundResultError(stripped.LastError) {
+		stripped.LastError = nil
+	}
+	stripped.Reason = cooldownReason("", stripped.Quota, stripped.LastError)
+	if stripped.NonQuota != nil && isAntigravityTransientNotFoundResultError(stripped.NonQuota.Error) {
+		if survivingErr != nil {
+			nq := stripped.NonQuota.clone()
+			nq.Error = cloneError(survivingErr)
+			stripped.NonQuota = nq
+		} else if !stripped.NonQuota.ForceUntil.After(now) && !stripped.NonQuota.Challenge.NextRecoverAt.After(now) {
+			stripped.NonQuota = nil
+		} else {
+			nq := stripped.NonQuota.clone()
+			nq.Error = nil
+			stripped.NonQuota = nq
+		}
+	}
+	return stripped, true
+}
+
 func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.Time, refreshedOrReplaced, disableCooling, projected bool) bool {
 	if auth == nil || strings.TrimSpace(record.AuthID) != auth.ID || !record.NextRetryAfter.After(now) || auth.Disabled || auth.Status == StatusDisabled || (disableCooling && !isForceCooldownRecordAt(record, now)) || hasUnauthorizedAuthFailure(auth) {
+		return false
+	}
+	var keepRecord bool
+	record, keepRecord = stripPersistedAntigravityTransientNotFoundLayer(auth, record, now)
+	if !keepRecord {
 		return false
 	}
 	updatedAt := record.UpdatedAt
@@ -802,7 +1024,8 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 	seedInitialForceCooldownDeadlines(auth)
 	outerForceUntil := recordOuterForceUntil(record)
 	indepForceUntil := recordIndependentForceUntil(record)
-	skipRefreshClearableAuthLayer := refreshedOrReplaced || (!auth.LastRefreshedAt.IsZero() && auth.LastRefreshedAt.After(updatedAt))
+	lastRefreshedAt := auth.EffectiveLastRefreshedAt()
+	skipRefreshClearableAuthLayer := refreshedOrReplaced || (!lastRefreshedAt.IsZero() && lastRefreshedAt.After(updatedAt))
 	if model == "" {
 		recordNonAuthRetry := record.NonAuthCredentialRetryAfter
 		if !record.NonAuthCredentialRetryEvaluated && recordNonAuthRetry.IsZero() && record.CredentialRetryAfter.After(now) && !isRefreshClearableCredentialError(record.LastError) {
@@ -954,6 +1177,10 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 		}
 		if recordNonQuota.After(now) && recordNonQuota.After(auth.nonQuotaCooldownUntil) {
 			auth.nonQuotaCooldownUntil = recordNonQuota
+		}
+		if record.NonTransientNotFoundUntil.After(now) && record.NonTransientNotFoundUntil.After(auth.nonTransientNotFoundUntil) {
+			auth.nonTransientNotFoundUntil = record.NonTransientNotFoundUntil
+			auth.nonTransientNotFoundError = cloneError(record.NonTransientNotFoundError)
 		}
 		auth.forceCooldownSeeded = true
 		auth.Generation++
@@ -1238,6 +1465,8 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 		nonCapacityCooldownUntil:        recordNonCapacityUntil,
 		nonAuthNonQuotaCooldownUntil:    recordNonAuthNonQuotaUntil,
 		nonAuthNonCapacityCooldownUntil: recordNonAuthNonCapacityUntil,
+		nonTransientNotFoundUntil:       record.NonTransientNotFoundUntil,
+		nonTransientNotFoundError:       cloneError(record.NonTransientNotFoundError),
 		forceCooldownSeeded:             true,
 	})
 	// The persisted independent layer joins the merge newest-wins; a newer
@@ -1269,6 +1498,8 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 				nonCapacityCooldownUntil:        recordNonCapacityUntil,
 				nonAuthNonQuotaCooldownUntil:    recordNonAuthNonQuotaUntil,
 				nonAuthNonCapacityCooldownUntil: recordNonAuthNonCapacityUntil,
+				nonTransientNotFoundUntil:       record.NonTransientNotFoundUntil,
+				nonTransientNotFoundError:       cloneError(record.NonTransientNotFoundError),
 				forceCooldownSeeded:             true,
 			}
 			preferred := state.credentialQuotaShadow.cloneShallow()
@@ -1309,6 +1540,10 @@ func restoreCredentialCooldown(auth *Auth, record CooldownStateRecord, now time.
 			}
 			if indepNonAuthNonCapacityUntil.After(now) && indepNonAuthNonCapacityUntil.After(restoredShadow.nonAuthNonCapacityCooldownUntil) {
 				restoredShadow.nonAuthNonCapacityCooldownUntil = indepNonAuthNonCapacityUntil
+			}
+			if record.IndependentNonTransientNotFoundUntil.After(now) && record.IndependentNonTransientNotFoundUntil.After(restoredShadow.nonTransientNotFoundUntil) {
+				restoredShadow.nonTransientNotFoundUntil = record.IndependentNonTransientNotFoundUntil
+				restoredShadow.nonTransientNotFoundError = cloneError(record.IndependentNonTransientNotFoundError)
 			}
 			if !strippedRefreshClearableShadow {
 				if record.IndependentNonQuotaCooldownUntil.After(now) && record.IndependentNonQuotaCooldownUntil.After(restoredShadow.nonQuotaCooldownUntil) {
@@ -1694,6 +1929,9 @@ func clearDisabledCooldownStateForAuth(auth *Auth, now time.Time) bool {
 			state.nonCapacityCooldownUntil = time.Time{}
 			state.nonAuthNonQuotaCooldownUntil = time.Time{}
 			state.nonAuthNonCapacityCooldownUntil = time.Time{}
+			state.transientNotFoundUntil = time.Time{}
+			state.nonTransientNotFoundUntil = time.Time{}
+			state.nonTransientNotFoundError = nil
 			state.credentialQuotaShadow = nil
 			state.credentialQuotaPropagated = false
 			state.UpdatedAt = now
@@ -1718,6 +1956,11 @@ func clearDisabledCooldownStateForAuth(auth *Auth, now time.Time) bool {
 	}
 	if !keepAuthLevelForce && !auth.nonQuotaCooldownUntil.IsZero() {
 		auth.nonQuotaCooldownUntil = time.Time{}
+	}
+	if !keepAuthLevelForce {
+		auth.transientNotFoundUntil = time.Time{}
+		auth.nonTransientNotFoundUntil = time.Time{}
+		auth.nonTransientNotFoundError = nil
 	}
 
 	prevUnavailable := auth.Unavailable
@@ -1769,6 +2012,9 @@ func clearCooldownStateForAuth(auth *Auth, now time.Time) bool {
 	auth.nonAuthCredentialLastError = nil
 	auth.nonAuthCredentialRebindUntil = time.Time{}
 	auth.nonQuotaCooldownUntil = time.Time{}
+	auth.transientNotFoundUntil = time.Time{}
+	auth.nonTransientNotFoundUntil = time.Time{}
+	auth.nonTransientNotFoundError = nil
 	auth.cooldownRecordedSeq = 0
 	if isDisabled {
 		if !auth.NextRetryAfter.IsZero() || auth.Quota.Exceeded || !auth.Quota.NextRecoverAt.IsZero() {
@@ -1794,6 +2040,9 @@ func clearCooldownStateForAuth(auth *Auth, now time.Time) bool {
 		state.nonCapacityCooldownUntil = time.Time{}
 		state.nonAuthNonQuotaCooldownUntil = time.Time{}
 		state.nonAuthNonCapacityCooldownUntil = time.Time{}
+		state.transientNotFoundUntil = time.Time{}
+		state.nonTransientNotFoundUntil = time.Time{}
+		state.nonTransientNotFoundError = nil
 		state.cooldownRecordedSeq = 0
 		if state.Status == StatusDisabled {
 			if !state.NextRetryAfter.IsZero() || state.Quota.Exceeded || !state.Quota.NextRecoverAt.IsZero() || state.credentialQuotaShadow != nil || state.credentialQuotaPropagated {
@@ -1900,14 +2149,19 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	models = dedupeStrings(models)
 	auth.Generation++
 	auth.UpdatedAt = now
+	adopted, adoptedCooldown, errPersist := m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
 	snapshot = auth.Clone()
 	if trackCooldownState {
 		cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
-		cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+		cooldownStateChanged = adoptedCooldown || !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+	} else if adoptedCooldown {
+		cooldownStateChanged = true
 	}
-	errPersist := m.persistLocked(ctx, auth)
 	m.mu.Unlock()
 	releaseMutation()
+	if adopted {
+		m.queueRefreshReschedule(authID)
+	}
 
 	defer func() {
 		if cooldownStateChanged {
@@ -2052,7 +2306,13 @@ func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
 		a.NonAuthCredentialRetryEvaluated != b.NonAuthCredentialRetryEvaluated ||
 		!a.NonAuthCredentialRetryAfter.Equal(b.NonAuthCredentialRetryAfter) ||
 		!cooldownErrorEqual(a.NonAuthCredentialLastError, b.NonAuthCredentialLastError) ||
-		!a.NonAuthCredentialRebindUntil.Equal(b.NonAuthCredentialRebindUntil) {
+		!a.NonAuthCredentialRebindUntil.Equal(b.NonAuthCredentialRebindUntil) ||
+		!a.TransientNotFoundUntil.Equal(b.TransientNotFoundUntil) ||
+		!a.IndependentTransientNotFoundUntil.Equal(b.IndependentTransientNotFoundUntil) ||
+		!a.NonTransientNotFoundUntil.Equal(b.NonTransientNotFoundUntil) ||
+		!cooldownErrorEqual(a.NonTransientNotFoundError, b.NonTransientNotFoundError) ||
+		!a.IndependentNonTransientNotFoundUntil.Equal(b.IndependentNonTransientNotFoundUntil) ||
+		!cooldownErrorEqual(a.IndependentNonTransientNotFoundError, b.IndependentNonTransientNotFoundError) {
 		return false
 	}
 	if !maps.Equal(a.CooldownSignals, b.CooldownSignals) || !maps.Equal(a.IndependentCooldownSignals, b.IndependentCooldownSignals) {
@@ -2149,6 +2409,54 @@ func authCooldownStateRecord(auth *Auth, now time.Time) (CooldownStateRecord, bo
 	if auth.nonQuotaCooldownUntil.After(now) {
 		nonQuotaUntil = auth.nonQuotaCooldownUntil
 	}
+	var transientNotFoundUntil time.Time
+	if auth.transientNotFoundUntil.After(now) {
+		transientNotFoundUntil = auth.transientNotFoundUntil
+	}
+	var nonTransientNotFoundUntil time.Time
+	var nonTransientNotFoundErr *Error
+	if auth.nonTransientNotFoundUntil.After(now) {
+		nonTransientNotFoundUntil = auth.nonTransientNotFoundUntil
+		nonTransientNotFoundErr = cloneError(auth.nonTransientNotFoundError)
+	}
+	if executorKeyFromAuth(auth) == "antigravity" && len(auth.ModelStates) > 0 {
+		var (
+			anyTransientModel                 bool
+			allModelsHaveNonQuotaNonTransient = true
+			minModelNonQuotaNonTransient      time.Time
+			minModelNonQuotaNonTransientErr   *Error
+		)
+		for _, st := range auth.ModelStates {
+			if st == nil {
+				continue
+			}
+			if st.transientNotFoundUntil.After(now) {
+				anyTransientModel = true
+				if st.transientNotFoundUntil.After(transientNotFoundUntil) {
+					transientNotFoundUntil = st.transientNotFoundUntil
+				}
+			}
+			var modelNonQuotaNonTransient time.Time
+			var modelNonQuotaNonTransientErr *Error
+			if st.nonTransientNotFoundUntil.After(now) {
+				modelNonQuotaNonTransient = st.nonTransientNotFoundUntil
+				modelNonQuotaNonTransientErr = st.nonTransientNotFoundError
+			}
+			if u := effectiveModelForceUntil(st); u.After(modelNonQuotaNonTransient) && !st.quotaForceCooldownUntil.Equal(u) {
+				modelNonQuotaNonTransient = u
+			}
+			if !modelNonQuotaNonTransient.After(now) {
+				allModelsHaveNonQuotaNonTransient = false
+			} else if minModelNonQuotaNonTransient.IsZero() || modelNonQuotaNonTransient.Before(minModelNonQuotaNonTransient) {
+				minModelNonQuotaNonTransient = modelNonQuotaNonTransient
+				minModelNonQuotaNonTransientErr = modelNonQuotaNonTransientErr
+			}
+		}
+		if anyTransientModel && allModelsHaveNonQuotaNonTransient && minModelNonQuotaNonTransient.After(now) && minModelNonQuotaNonTransient.After(nonTransientNotFoundUntil) {
+			nonTransientNotFoundUntil = minModelNonQuotaNonTransient
+			nonTransientNotFoundErr = cloneError(minModelNonQuotaNonTransientErr)
+		}
+	}
 	return CooldownStateRecord{
 		Provider:                        strings.TrimSpace(auth.Provider),
 		AuthID:                          auth.ID,
@@ -2171,6 +2479,9 @@ func authCooldownStateRecord(auth *Auth, now time.Time) (CooldownStateRecord, bo
 		NonAuthCredentialRebindUntil:    nonAuthCredentialRebindUntil,
 		NonAuthCredentialRetryEvaluated: true,
 		NonQuotaCooldownUntil:           nonQuotaUntil,
+		TransientNotFoundUntil:          transientNotFoundUntil,
+		NonTransientNotFoundUntil:       nonTransientNotFoundUntil,
+		NonTransientNotFoundError:       nonTransientNotFoundErr,
 	}, true
 }
 
@@ -2214,6 +2525,16 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 	if state.nonAuthNonCapacityCooldownUntil.After(now) {
 		modelNonAuthNonCapacityUntil = state.nonAuthNonCapacityCooldownUntil
 	}
+	var modelTransientNotFoundUntil time.Time
+	if state.transientNotFoundUntil.After(now) {
+		modelTransientNotFoundUntil = state.transientNotFoundUntil
+	}
+	var modelNonTransientNotFoundUntil time.Time
+	var modelNonTransientNotFoundErr *Error
+	if state.nonTransientNotFoundUntil.After(now) {
+		modelNonTransientNotFoundUntil = state.nonTransientNotFoundUntil
+		modelNonTransientNotFoundErr = cloneError(state.nonTransientNotFoundError)
+	}
 	record := CooldownStateRecord{
 		Provider:                        strings.TrimSpace(auth.Provider),
 		AuthID:                          auth.ID,
@@ -2238,6 +2559,9 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 		NonCapacityCooldownUntil:        modelNonCapacityUntil,
 		NonAuthNonQuotaCooldownUntil:    modelNonAuthNonQuotaUntil,
 		NonAuthNonCapacityCooldownUntil: modelNonAuthNonCapacityUntil,
+		TransientNotFoundUntil:          modelTransientNotFoundUntil,
+		NonTransientNotFoundUntil:       modelNonTransientNotFoundUntil,
+		NonTransientNotFoundError:       modelNonTransientNotFoundErr,
 	}
 	if state.credentialQuotaShadow != nil {
 		record.IndependentState = state.credentialQuotaShadow.cloneShallow()
@@ -2258,6 +2582,13 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 		}
 		if state.credentialQuotaShadow.nonAuthNonCapacityCooldownUntil.After(now) {
 			record.IndependentNonAuthNonCapacityCooldownUntil = state.credentialQuotaShadow.nonAuthNonCapacityCooldownUntil
+		}
+		if state.credentialQuotaShadow.transientNotFoundUntil.After(now) {
+			record.IndependentTransientNotFoundUntil = state.credentialQuotaShadow.transientNotFoundUntil
+		}
+		if state.credentialQuotaShadow.nonTransientNotFoundUntil.After(now) {
+			record.IndependentNonTransientNotFoundUntil = state.credentialQuotaShadow.nonTransientNotFoundUntil
+			record.IndependentNonTransientNotFoundError = cloneError(state.credentialQuotaShadow.nonTransientNotFoundError)
 		}
 		if state.credentialQuotaShadow.Quota.Exceeded && state.credentialQuotaShadow.Quota.NextRecoverAt.After(now) &&
 			!state.credentialQuotaShadow.NextRetryAfter.After(state.credentialQuotaShadow.Quota.NextRecoverAt) {
@@ -2412,6 +2743,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	terminalAntigravityGrant := false
 	releasedCredentialQuota := false
 	appliedVerification := false
+	adoptedCredentials := false
 	wasTOSSkippedBefore := false
 	now := time.Now()
 	// A 401 condemns the access token, except one a -and-cooldown rule matched, an alternate/downscoped token 401, or a non-refreshable terminal 401.
@@ -2485,11 +2817,17 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		if terminalAntigravityGrant {
 			m.notifyAuthChangeLocked(auth.ID)
 		}
-		_ = m.persistLocked(ctx, auth)
+		adopted, adoptedCooldown, _ := m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
+		if adopted {
+			adoptedCredentials = true
+			recheckRefresh = true
+		}
 		authSnapshot = auth.Clone()
 		if trackCooldownState {
 			cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
-			cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+			cooldownStateChanged = adoptedCooldown || !cooldownStateRecordsEqual(cooldownRecordsBefore, cooldownRecordsAfter)
+		} else if adoptedCooldown {
+			cooldownStateChanged = true
 		}
 	}
 	m.mu.Unlock()
@@ -2498,7 +2836,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 		recordRemoteUpstreamSuccess(ctx, authSnapshot, result.Provider, result.startedAt, now)
 	}
 	if m.scheduler != nil && authSnapshot != nil {
-		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
+		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant || adoptedCredentials
 		var targetModels []string
 		if !credentialScopedResult && modelKey != "" {
 			targetModels = append(targetModels, modelKey)
@@ -3042,6 +3380,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				prevModelForceUntil := state.forceCooldownUntil
 				prevModelQuota := cooldownFieldsOf(state.Quota)
 				prevModelQuotaSignals := maps.Clone(state.Quota.cooldownSignals)
+				prevModelLastErr := cloneError(state.LastError)
+				prevModelStatusMsg := state.StatusMessage
+				prevAuthLastErr := cloneError(auth.LastError)
+				prevAuthStatusMsg := auth.StatusMessage
+				isAntigravityProvider := executorKeyFromAuth(auth) == "antigravity"
+				incomingAntigravityTransient404 := isAntigravityProvider && isAntigravityTransientNotFoundResultError(result.Error)
 				var ownModelForceDeadline time.Time
 				var ownModelNonQuotaDeadline time.Time
 				isForceResult := isForceCooldownError(result.Error)
@@ -3324,6 +3668,12 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				if !result.CredentialScope && ownModelNonQuotaDeadline.After(now) {
 					state.recordNonQuotaFailure(now, isForceResult, ownModelNonQuotaDeadline)
 				}
+				if incomingAntigravityTransient404 && ownModelNonQuotaDeadline.After(now) && ownModelNonQuotaDeadline.After(state.transientNotFoundUntil) {
+					state.transientNotFoundUntil = ownModelNonQuotaDeadline
+				} else if isAntigravityProvider && !incomingAntigravityTransient404 && !isQuotaCooldownResultError(result.Error) && ownModelNonQuotaDeadline.After(now) && ownModelNonQuotaDeadline.After(state.nonTransientNotFoundUntil) {
+					state.nonTransientNotFoundUntil = ownModelNonQuotaDeadline
+					state.nonTransientNotFoundError = cloneError(result.Error)
+				}
 				if ownModelNonQuotaDeadline.After(state.nonQuotaCooldownUntil) {
 					state.nonQuotaCooldownUntil = ownModelNonQuotaDeadline
 				}
@@ -3406,6 +3756,18 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 				// clears the deadline.
 				if !state.NextRetryAfter.IsZero() && prevModelRetryAfter.After(state.NextRetryAfter) && prevModelRetryAfter.After(now) {
 					state.NextRetryAfter = prevModelRetryAfter
+					if incomingAntigravityTransient404 && prevModelLastErr != nil && !isAntigravityTransientNotFoundResultError(prevModelLastErr) {
+						state.LastError = cloneError(prevModelLastErr)
+						if prevModelStatusMsg != "" {
+							state.StatusMessage = prevModelStatusMsg
+						} else {
+							state.StatusMessage = prevModelLastErr.Message
+						}
+						if !wasTerminalUnauthorized && prevAuthLastErr != nil && !isAntigravityTransientNotFoundResultError(prevAuthLastErr) {
+							auth.LastError = cloneError(prevAuthLastErr)
+							auth.StatusMessage = prevAuthStatusMsg
+						}
+					}
 				}
 				// Capture the dispatch watermark before composing layers so the
 				// independent shadow carries this failure's stale-success
@@ -3647,7 +4009,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 		// it with a generic error status.
 	} else if rejectsToken && authHasRefreshCredential(auth) {
 		if auth.NextRefreshAfter.IsZero() {
-			if !auth.LastRefreshedAt.IsZero() && now.Sub(auth.LastRefreshedAt) < refreshFailureBackoff {
+			if lastRefreshedAt := auth.EffectiveLastRefreshedAt(); !lastRefreshedAt.IsZero() && now.Sub(lastRefreshedAt) < refreshFailureBackoff {
 				auth.NextRefreshAfter = now.Add(refreshFailureBackoff)
 			} else {
 				auth.NextRefreshAfter = now
@@ -3803,6 +4165,7 @@ func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Re
 	}
 
 	var authSnapshot *Auth
+	var adopted, adoptedCooldown bool
 	releaseMutation := m.lockAuthMutation(result.AuthID)
 	defer releaseMutation()
 	m.mu.Lock()
@@ -3823,11 +4186,18 @@ func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Re
 		}
 		auth.Generation++
 		auth.UpdatedAt = now
-		_ = m.persistLocked(ctx, auth)
+		adopted, adoptedCooldown, _ = m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
 		authSnapshot = auth.Clone()
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if adopted && authSnapshot != nil {
+		m.RefreshSchedulerEntry(authSnapshot.ID)
+		m.queueRefreshReschedule(authSnapshot.ID)
+	}
+	if adoptedCooldown {
+		m.persistCooldownStates(context.Background())
+	}
 
 	m.hook.OnResult(ctx, result)
 	m.publishErrorEvent(result, authSnapshot)
@@ -4050,6 +4420,18 @@ func mergeModelState(target, source *ModelState) *ModelState {
 	if source.nonAuthNonCapacityCooldownUntil.After(merged.nonAuthNonCapacityCooldownUntil) {
 		merged.nonAuthNonCapacityCooldownUntil = source.nonAuthNonCapacityCooldownUntil
 	}
+	merged.transientNotFoundUntil = target.transientNotFoundUntil
+	if source.transientNotFoundUntil.After(merged.transientNotFoundUntil) {
+		merged.transientNotFoundUntil = source.transientNotFoundUntil
+	}
+	merged.nonTransientNotFoundUntil = target.nonTransientNotFoundUntil
+	merged.nonTransientNotFoundError = cloneError(target.nonTransientNotFoundError)
+	if source.nonTransientNotFoundUntil.After(merged.nonTransientNotFoundUntil) {
+		merged.nonTransientNotFoundUntil = source.nonTransientNotFoundUntil
+		merged.nonTransientNotFoundError = cloneError(source.nonTransientNotFoundError)
+	} else if merged.nonTransientNotFoundError == nil && source.nonTransientNotFoundError != nil {
+		merged.nonTransientNotFoundError = cloneError(source.nonTransientNotFoundError)
+	}
 	merged.forceCooldownSeeded = target.forceCooldownSeeded || source.forceCooldownSeeded
 	if merged.StatusMessage == "" {
 		merged.StatusMessage = fallback.StatusMessage
@@ -4144,6 +4526,9 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.nonCapacityCooldownUntil = time.Time{}
 	state.nonAuthNonQuotaCooldownUntil = time.Time{}
 	state.nonAuthNonCapacityCooldownUntil = time.Time{}
+	state.transientNotFoundUntil = time.Time{}
+	state.nonTransientNotFoundUntil = time.Time{}
+	state.nonTransientNotFoundError = nil
 	state.credentialQuotaShadow = nil
 	state.credentialQuotaPropagated = false
 	state.UpdatedAt = now
@@ -4468,6 +4853,9 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 	auth.nonAuthCredentialLastError = nil
 	auth.nonAuthCredentialRebindUntil = time.Time{}
 	auth.nonQuotaCooldownUntil = time.Time{}
+	auth.transientNotFoundUntil = time.Time{}
+	auth.nonTransientNotFoundUntil = time.Time{}
+	auth.nonTransientNotFoundError = nil
 	auth.UpdatedAt = now
 }
 
@@ -6256,6 +6644,8 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 	prevAuthForceUntil := auth.forceCooldownUntil
 	prevAuthQuota := cooldownFieldsOf(auth.Quota)
 	prevAuthQuotaSignals := maps.Clone(auth.Quota.cooldownSignals)
+	prevAuthLastErr := cloneError(auth.LastError)
+	prevAuthStatusMsg := auth.StatusMessage
 	var prevCredQuotaForceUntil time.Time
 	if prevAuthQuota.Exceeded && prevAuthQuota.Reason == "credential_quota" && prevAuthQuota.NextRecoverAt.After(now) && auth.credQuotaForceUntil.After(now) {
 		prevCredQuotaForceUntil = auth.credQuotaForceUntil
@@ -6430,6 +6820,16 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 		if ownAuthNonQuotaDeadline.After(auth.nonQuotaCooldownUntil) {
 			auth.nonQuotaCooldownUntil = ownAuthNonQuotaDeadline
 		}
+		if executorKeyFromAuth(auth) == "antigravity" && ownAuthNonQuotaDeadline.After(now) {
+			if isAntigravityTransientNotFoundResultError(resultErr) {
+				if ownAuthNonQuotaDeadline.After(auth.transientNotFoundUntil) {
+					auth.transientNotFoundUntil = ownAuthNonQuotaDeadline
+				}
+			} else if ownAuthNonQuotaDeadline.After(auth.nonTransientNotFoundUntil) {
+				auth.nonTransientNotFoundUntil = ownAuthNonQuotaDeadline
+				auth.nonTransientNotFoundError = cloneError(resultErr)
+			}
+		}
 	}
 	if isForceAuth {
 		if ownAuthForceDeadline.IsZero() {
@@ -6484,6 +6884,10 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 	// deliberate zero write (disableCooling) still clears it.
 	if !auth.NextRetryAfter.IsZero() && prevAuthRetryAfter.After(auth.NextRetryAfter) && prevAuthRetryAfter.After(now) {
 		auth.NextRetryAfter = prevAuthRetryAfter
+		if executorKeyFromAuth(auth) == "antigravity" && isAntigravityTransientNotFoundResultError(resultErr) && prevAuthLastErr != nil && !isAntigravityTransientNotFoundResultError(prevAuthLastErr) {
+			auth.LastError = cloneError(prevAuthLastErr)
+			auth.StatusMessage = prevAuthStatusMsg
+		}
 	}
 	if !isForceAuth {
 		return time.Time{}, ownAuthRetryDeadline
